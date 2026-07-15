@@ -1,0 +1,73 @@
+\documentclass[UTF8,openany,11pt]{ctexbook}
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage[backend=biber,style=numeric,sorting=none]{biblatex}
+\addbibresource{references.bib}
+
+\definecolor{ink}{HTML}{172121}
+\definecolor{accent}{HTML}{C94C2B}
+\definecolor{soft}{HTML}{F3EFE7}
+\definecolor{codegreen}{HTML}{315C45}
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,citecolor=accent}
+\setlist{nosep,leftmargin=2em}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{从零实现 Qwen CUDA 推理运行时}
+\fancyhead[R]{\thepage}
+\setlength{\headheight}{14pt}
+
+\lstdefinestyle{project}{
+  backgroundcolor=\color{soft},
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{accent}\bfseries,
+  commentstyle=\color{codegreen},
+  stringstyle=\color{blue!50!black},
+  numbers=left,
+  numberstyle=\tiny\color{black!45},
+  breaklines=true,
+  frame=single,
+  rulecolor=\color{black!15},
+  showstringspaces=false,
+  tabsize=2
+}
+\lstset{style=project}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\shape}[1]{\ensuremath{\mathtt{#1}}}
+\newenvironment{checkpoint}{
+  \begin{quote}\color{ink}\textbf{本节检查点：}
+}{\end{quote}}
+
+\title{\Huge 从零实现 Qwen CUDA 推理运行时\\[0.8em]
+\Large 纯 PyTorch 模型、注册 CUDA 算子、FlashAttention 与 Paged KV Cache}
+\author{qwen-cuda-runtime 项目学习文档}
+\date{2026 年 7 月}
+
+\begin{document}
+\frontmatter
+\maketitle
+\tableofcontents
+
+\mainmatter
+\include{chapters/00_roadmap}
+\include{chapters/01_tensor_cuda}
+\include{chapters/02_qwen_math}
+\include{chapters/03_registered_ops}
+\include{chapters/04_paged_kv}
+\include{chapters/05_attention}
+\include{chapters/06_runtime_graph}
+\include{chapters/07_validation_benchmark}
+\include{chapters/08_labs}
+
+\backmatter
+\printbibliography[heading=bibintoc,title={参考资料}]
+\end{document}

@@ -1,0 +1,93 @@
+\chapter{把 CUDA Kernel 注册成 PyTorch 算子}
+
+\section{为什么不直接写一个 Python 扩展函数}
+
+一个成熟的 PyTorch 算子不只是“能从 Python 调到 CUDA”。它还需要 schema，告诉 dispatcher：
+
+\begin{itemize}
+  \item 输入输出各是什么类型；
+  \item 哪些 tensor 会被修改；
+  \item CUDA、CPU 或其他 device 应该选哪个实现；
+  \item FakeTensor 或编译工具如何推导输出 shape。
+\end{itemize}
+
+PyTorch 推荐使用 \code{TORCH\_LIBRARY} 定义 schema，再使用
+\code{TORCH\_LIBRARY\_IMPL} 注册后端实现\cite{pytorchcustomops,pytorchregistration}。
+
+\section{Schema 是一份契约}
+
+\begin{lstlisting}[language=C++,caption={registration.cpp 的关键片段}]
+TORCH_LIBRARY(qwen_cuda, library) {
+  library.def(
+    "fused_add_rms_norm(Tensor input, Tensor(a!) residual, "
+    "Tensor weight, float eps) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(qwen_cuda, CUDA, library) {
+  library.impl("fused_add_rms_norm", &fused_add_rms_norm_cuda);
+}
+\end{lstlisting}
+
+\code{Tensor(a!)} 的含义是：这个参数属于别名集合 $a$，并且会被修改。若 kernel 修改了 residual，
+schema 却没写，编译器可能错误地复用旧值。别名标注不是文档装饰，而是正确性的一部分。
+
+\section{从 Python 到 CUDA 的调用链}
+
+以 RMSNorm 为例：
+
+\begin{enumerate}
+  \item \code{model.py} 调用 \code{ops.rms\_norm}；
+  \item \code{ops.py} 调用 \code{torch.ops.qwen\_cuda.rms\_norm}；
+  \item dispatcher 根据输入位于 CUDA device，选择 CUDA implementation；
+  \item C++ wrapper 检查 shape、dtype、contiguous 和 device；
+  \item wrapper 在 PyTorch 当前 stream 上启动 CUDA kernel；
+  \item 返回的 tensor 继续进入 PyTorch 模型图。
+\end{enumerate}
+
+注意“当前 stream”。如果 kernel 私自使用默认 stream，前后算子可能发生竞态；本项目通过
+\code{at::cuda::getCurrentCUDAStream} 获取调用者 stream。
+
+\section{每个自定义算子的职责}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+算子 & 输入重点 & 做什么 \\
+\midrule
+\code{rms\_norm} & 任意行数，最后一维归一化 & FP32 平方和归约 \\
+\code{fused\_add\_rms\_norm} & input 与 residual 同 shape & 原地加残差再归一化 \\
+\code{silu\_mul} & 最后一维为 $2d_{ff}$ & 读取 gate/up 两半 \\
+\code{rope\_cache} & Q/K/V、position、block table & 旋转 Q/K 并写 packed cache \\
+\code{paged\_attention} & 单 token Q 与 page cache & native decode attention \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{检查写在 host wrapper，热循环写在 device}
+
+host wrapper 会检查 dtype 和 shape。这样错误会显示为“head dimension mismatch”，而不是稍后变成
+难以定位的非法显存访问。检查只在 graph capture 时执行一次，CUDA Graph replay 不再运行 Python
+或 C++ 参数检查，因此不会增加每 token 开销。
+
+\section{FakeTensor 为什么重要}
+
+FakeTensor 不保存真实数据，只保存 shape、dtype、device 等元信息。\code{ops.py} 为每个 schema
+注册 fake implementation，例如 RMSNorm 直接返回 \code{empty\_like(input)}。这使图编译工具知道输出
+shape 不变。注意 fake function 不能真的读取 input 数值，也不能启动 CUDA kernel。
+
+\section{初学者常见错误}
+
+\begin{enumerate}
+  \item 修改 tensor 却漏写 \code{!} 别名标记；
+  \item 用默认 CUDA stream，造成偶发错误；
+  \item 假定 split 后的 tensor 连续；
+  \item 用 BF16 累加归约；
+  \item kernel 启动后不调用 \code{C10\_CUDA\_KERNEL\_LAUNCH\_CHECK}；
+  \item 只测试随机小 shape，没有覆盖跨 page 边界。
+\end{enumerate}
+
+\begin{checkpoint}
+你应该能沿着 \code{model.py -> ops.py -> registration.cpp -> *.cu} 找到任意算子的完整调用路径，
+并解释 schema 中的 mutation 标记。
+\end{checkpoint}
+

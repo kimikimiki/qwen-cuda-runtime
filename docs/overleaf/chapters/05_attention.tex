@@ -1,0 +1,79 @@
+\chapter{FlashAttention 与 Decode Paged Attention}
+
+\section{不要显式保存完整 attention matrix}
+
+朴素 attention 先计算 $QK^\top$，保存 $S\times S$ 分数，再 softmax，再乘 V。长序列中，中间矩阵
+会产生大量 HBM 流量。FlashAttention 把 Q/K/V 分 tile 搬到片上存储，并使用 online softmax，避免
+完整中间矩阵落到 HBM。FlashAttention-2 进一步改进 block 和 warp 的工作划分\cite{flashattention2}。
+
+本项目 prefill 通过已注册的 \code{qwen\_cuda::flash\_attention} 调用 PyTorch fused SDPA。它仍然是
+项目的 PyTorch operator 边界，但底层 kernel 交给经过充分优化的官方 CUDA backend。
+
+\section{Online Softmax 推导}
+
+假设已经处理一部分 score，当前最大值为 $m$，指数和为 $l$，加权 V 累加为 $a$。看到新 score
+$s$ 时：
+
+\begin{align}
+m' &= \max(m,s),\\
+\alpha &= e^{m-m'},\qquad \beta=e^{s-m'},\\
+l' &= l\alpha+\beta,\\
+a' &= a\alpha+V_s\beta.
+\end{align}
+
+最后输出 $a/l$。最大值变化时，旧累加乘 $\alpha$ 重新缩放，因此不需要保存所有 score。
+
+\section{native 短上下文路径}
+
+短上下文时，每个 query head 启动一个 CTA：
+
+\begin{enumerate}
+  \item 多个 warp 并行计算不同 token 的 $Q\cdot K$；
+  \item logits 暂存在 shared memory；
+  \item block 内归约最大值和指数和；
+  \item 线程按 output dimension 累加 V。
+\end{enumerate}
+
+这个路径避免二次 kernel，但 shared memory 大小随 cache capacity 增长，所以只用于有限容量和短
+context。
+
+\section{native 长上下文路径}
+
+只给每个 query head 一个 block，会让单个 block 串行扫描很长的 K/V。split-KV 把 token 维切成
+64-token partitions。每个 partition 独立计算 $(m_j,l_j,a_j)$，第二个 kernel 再合并：
+
+\begin{align}
+m &= \max_j m_j,\\
+l &= \sum_j l_j e^{m_j-m},\\
+a &= \sum_j a_j e^{m_j-m},\\
+O &= a/l.
+\end{align}
+
+Qwen3 的两个 query heads 共享一个 KV head。partition kernel 让一个 warp 顺序计算这两个 query，
+但 K/V 只从全局显存读取一次，降低 GQA 的重复流量。
+
+\section{production 路径为什么存在}
+
+自研 kernel 是完整、可测试的教学实现，但在 RTX 3060 上仍未达到 vLLM CUDA kernel 的效率。
+production 后端直接调用 vLLM 已注册的 \code{paged\_attention\_v1}，并复用本项目写入的 packed
+cache。vLLM 项目采用 Apache-2.0\cite{vllmrepo}。
+
+这条边界必须诚实描述：
+
+\begin{itemize}
+  \item 自研：模型、权重打包、cache 分配、block table、RoPE/cache write、CUDA Graph；
+  \item 上游：production decode attention kernel；
+  \item 基准：报告整个请求，不宣称 production attention 是自研 kernel。
+\end{itemize}
+
+\section{为什么同一模型会生成不同的第八个 token}
+
+softmax 与归约不满足浮点结合律。不同线程划分会改变加法顺序，BF16/FP32 混合路径也可能不同。
+前几步很小的 logits 差异会在两个候选接近时改变 argmax，之后自回归输入不同，文本自然分叉。
+因此验证应同时看误差统计、首 token top-1 和多步 token，而不是要求逐 bit 相同。
+
+\begin{checkpoint}
+你应该能解释：prefill 为什么不使用 decode kernel，长上下文为什么要 split-KV，以及 production
+性能数字中哪些部分来自上游 vLLM。
+\end{checkpoint}
+

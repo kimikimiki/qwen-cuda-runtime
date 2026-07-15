@@ -1,0 +1,84 @@
+\chapter{从模型前向到 CUDA Graph 生成引擎}
+
+\section{为什么 Python 会成为问题}
+
+Qwen3-0.6B 每个 decode step 有 28 层。每层包含 4 个 GEMM、多次 norm、RoPE、cache write、
+attention 和 activation。即使单个 kernel 很快，Python 和 dispatcher 逐个提交几百次操作也会产生
+固定开销。
+
+CUDA Graph 记录一串 GPU 操作及其依赖，之后通过一次 replay 重新提交。条件是 tensor 地址和 shape
+保持不变。decode 恰好满足 shape 固定：每步输入都是 $[B,1]$，变化的只是内容、position 和长度。
+
+\section{把动态状态留在 GPU}
+
+\code{CUDAGraphDecodeRunner} 保存以下静态地址：
+
+\begin{itemize}
+  \item \code{input\_ids}：shape $[1,1]$；
+  \item \code{cache.context\_lens}：GPU int32 tensor；
+  \item \code{token\_history}：预分配的 GPU int64 数组；
+  \item model weights 和 K/V cache；
+  \item graph capture 期间产生的中间 tensor。
+\end{itemize}
+
+graph 中的一步包含：
+
+\begin{equation}
+\text{embedding}\rightarrow28\text{ layers}\rightarrow
+\text{lm head}\rightarrow\operatorname{argmax}\rightarrow
+\text{write history}\rightarrow\text{next input}.
+\end{equation}
+
+因此固定长度 benchmark 可以连续 replay 127 次，最后一次性把 token history 复制到 CPU。
+
+\begin{center}
+\begin{tikzpicture}[>=stealth,node distance=10mm]
+  \tikzstyle{box}=[draw,rounded corners,fill=soft,minimum height=8mm,minimum width=23mm]
+  \node[box] (input) {input token};
+  \node[box,right=of input] (decode) {decode graph};
+  \node[box,right=of decode] (argmax) {argmax};
+  \node[box,right=of argmax] (write) {write history};
+  \draw[->] (input) -- (decode);
+  \draw[->] (decode) -- (argmax);
+  \draw[->] (argmax) -- (write);
+  \draw[->,bend right=35] (argmax.south) to node[below]{device copy} (input.south);
+\end{tikzpicture}
+\end{center}
+
+\section{Capture 为什么先 warmup}
+
+第一次调用 cuBLAS、PyTorch SDPA 或某些上游算子时，可能初始化 handle、选择算法或 JIT 编译。
+这些动作通常不能在 capture 中发生。runner 先执行 3 个 eager decode step，再同步，再 reset 长度，
+最后 capture。
+
+capture 本身会真正执行一次 graph，所以结束后还要 reset \code{context\_lens}。随后真实 prefill 会
+覆盖有效 page，旧数据不影响结果。
+
+\section{EOS 与吞吐的矛盾}
+
+若每个 token 都调用 \code{token.item()} 检查 EOS，CPU 必须等待 GPU，流水被打断。项目提供两种语义：
+
+\begin{itemize}
+  \item \code{ignore\_eos=True}：固定生成长度，走无逐步同步 graph fast path，适合 benchmark；
+  \item \code{ignore\_eos=False}：每步检查 EOS，适合普通交互，但吞吐包含同步代价。
+\end{itemize}
+
+不能用第一种 benchmark 数字声称第二种用户体验也完全相同。服务框架通常通过异步调度和批处理
+隐藏部分同步，而本项目是 batch-1 教学运行时。
+
+\section{显存池与 graph private pool}
+
+PyTorch CUDA allocator 会缓存已申请显存，避免每层反复调用系统级 \code{cudaMalloc}。graph capture
+还会保留中间 tensor 地址，replay 时重用相同 storage。Paged KV Cache 也在 engine 创建时一次性分配。
+这三层机制共同避免 decode 热路径频繁分配。
+
+\section{为什么不是 continuous batching server}
+
+vLLM 还包含请求队列、continuous batching、抢占、prefix sharing、多 GPU 等系统能力。本项目只比较
+一个离线 batch-1 请求，用于隔离模型执行效率。达到相似 token/s 不等于复制了 vLLM 服务系统。
+
+\begin{checkpoint}
+请解释为什么 CUDA Graph 可以让数值变化却要求地址不变，以及为什么 graph capture 完成后要 reset
+cache length。
+\end{checkpoint}
+

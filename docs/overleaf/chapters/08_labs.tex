@@ -1,0 +1,89 @@
+\chapter{动手实验与继续演进}
+
+\section{实验 1：只改一个 shape}
+
+目标：观察 context length 对 decode 的影响。
+
+\begin{enumerate}
+  \item 在 \code{benchmark\_custom.py} 中把输入长度改为 32、128、512、1024；
+  \item 固定 output length 为 128；
+  \item 分别运行 native 和 production；
+  \item 画出 input length 与 token/s；
+  \item 解释曲线为何不是严格反比。
+\end{enumerate}
+
+不要同时修改 page size，否则无法判断变化来自 context 还是 layout。
+
+\section{实验 2：理解 packed QKV}
+
+目标：证明拼接顺序会影响模型。
+
+在临时分支把权重拼接顺序从 $[Q,K,V]$ 改为 $[Q,V,K]$，运行整模型验证。你会看到程序仍可执行，
+shape 也完全合法，但 logits 和 token 立即错误。这说明 shape test 必要但不充分，checkpoint 语义同样
+需要参考实现。
+
+\section{实验 3：跨页置换}
+
+目标：证明 block table 真正在工作。
+
+分配 3 个物理页，把 block table 从 $[0,1,2]$ 改为 $[2,0,1]$。调用 RoPE/cache write 后，先按物理
+顺序查看数据，再按 block table 恢复逻辑顺序。预期 attention 输出不变，因为逻辑地址没有改变。
+
+\section{实验 4：去掉逐 token 同步}
+
+比较三种循环：
+
+\begin{enumerate}
+  \item 每步执行 \code{token.item()}；
+  \item eager decode，但只在最后同步；
+  \item CUDA Graph replay，只在最后同步。
+\end{enumerate}
+
+记录 128 个 output tokens 的时间。这个实验能区分“模型 kernel 时间”和“host 调度/同步时间”。
+
+\section{实验 5：为 native kernel 加新 dispatch}
+
+当前 native attention 使用短上下文单 CTA 和长上下文 split-KV。可以新增一个中等上下文策略：
+
+\begin{itemize}
+  \item 每个 CTA 同时处理同一 KV head 的两个 query heads；
+  \item K/V 放入 shared memory，只加载一次；
+  \item 比较寄存器占用、CTA 数和显存流量；
+  \item 用 128、256、512 三个 context 找 dispatch 阈值。
+\end{itemize}
+
+阈值必须来自目标 GPU 的测量。RTX 3060 的最佳值不应直接硬编码为所有架构的最佳值。
+
+\section{进一步工程化路线}
+
+若要把项目发展为真正的服务系统，建议按以下顺序：
+
+\begin{enumerate}
+  \item 支持变长 batch 和 padding-free prefill；
+  \item 建立 page allocator，而不是每个请求预分配顺序页；
+  \item continuous batching 与请求状态机；
+  \item prefix cache 和 page 引用计数；
+  \item FP8/INT8 权重与 KV 量化；
+  \item tensor parallel 和多 GPU 通信；
+  \item 取消 batch-1 CUDA Graph 限制，按 batch shape 建 graph pool；
+  \item 用 Nsight Compute 检查 occupancy、global load efficiency 和 stall reason。
+\end{enumerate}
+
+\section{最后的代码阅读清单}
+
+完成学习后，应能独立回答：
+
+\begin{itemize}
+  \item 为什么 Qwen3-0.6B 的 query width 是 2048？
+  \item 为什么 K/V head 比 query head 少？
+  \item RoPE 后的 K 为什么写 cache，Q 为什么不写？
+  \item block table 如何把逻辑 token 映射到 packed 物理地址？
+  \item online softmax 如何在不保存全部 score 时保持数值稳定？
+  \item 为什么 decode 使用 CUDA Graph，却仍能改变 token 和 position？
+  \item production benchmark 哪些代码是本项目实现，哪些来自上游？
+  \item 为什么“输出能读”不是正确性证明？
+\end{itemize}
+
+能回答这些问题后，再阅读 \code{csrc/paged\_attention.cu} 会从“看不懂的索引”变成一组可以逐项
+验证的 shape、地址和归约公式。
+

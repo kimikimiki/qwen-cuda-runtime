@@ -1,0 +1,64 @@
+\chapter{先看地图：我们究竟要造什么}
+
+\section{把一句需求拆成六个问题}
+
+“实现 Qwen 推理”听起来像一个任务，实际上至少包含六层问题：
+
+\begin{enumerate}
+  \item \textbf{数学层：}Qwen3 的一层到底算什么？
+  \item \textbf{权重层：}如何从 safetensors 找到每一个矩阵，并保证拼接顺序正确？
+  \item \textbf{算子层：}哪些操作交给 cuBLAS，哪些值得自己写 CUDA？
+  \item \textbf{状态层：}生成到第 $t$ 个 token 时，过去的 K/V 放在哪里？
+  \item \textbf{运行时层：}如何避免 Python 每一步发出几百次 GPU 调用？
+  \item \textbf{验证层：}输出一句看似合理的话，为什么不能证明实现正确？
+\end{enumerate}
+
+本项目严格把这些层分开。上层只能通过稳定接口调用下层，不能让 tokenizer 直接操作 CUDA 指针，
+也不能让一个 kernel 知道聊天模板是什么。
+
+\section{Prefill 与 Decode 是两种工作负载}
+
+假设 prompt 有 $S$ 个 token，模型有 $H$ 个 query heads，每个 head 维度为 $D$。
+
+\begin{itemize}
+  \item \textbf{Prefill：}一次处理 $S$ 个 token。矩阵乘较大，GPU 容易吃满；attention 需要处理
+  $S\times S$ 的因果关系。
+  \item \textbf{Decode：}每次只输入 1 个新 token，却要读取前面所有 K/V。矩阵很“瘦”，kernel
+  启动和显存带宽变得重要。
+\end{itemize}
+
+因此本项目不强迫两者使用同一个 attention kernel。prefill 委托给 PyTorch fused SDPA，decode 使用
+paged attention。这个选择不是代码风格偏好，而是 shape 决定的。
+
+\begin{center}
+\begin{tikzpicture}[node distance=12mm,>=stealth]
+  \tikzstyle{box}=[draw,rounded corners,fill=soft,minimum width=30mm,minimum height=9mm]
+  \node[box] (tokens) {Token IDs};
+  \node[box,right=of tokens] (model) {PyTorch Qwen3};
+  \node[box,right=of model] (ops) {Registered Ops};
+  \node[box,right=of ops] (cuda) {CUDA / cuBLAS};
+  \node[box,below=of model] (cache) {Paged KV Cache};
+  \draw[->] (tokens) -- (model);
+  \draw[->] (model) -- (ops);
+  \draw[->] (ops) -- (cuda);
+  \draw[<->] (model) -- (cache);
+\end{tikzpicture}
+\end{center}
+
+\section{学习顺序}
+
+第一次阅读时，不要从最长的 CUDA 文件开始。推荐顺序如下：
+
+\begin{enumerate}
+  \item 阅读 \code{config.py}，把所有 shape 写在纸上。
+  \item 阅读 \code{model.py}，只追踪 tensor shape，暂时忽略 kernel 细节。
+  \item 阅读 \code{runtime/cache.py}，画出逻辑页到物理页的映射。
+  \item 阅读 \code{ops.py} 和 \code{registration.cpp}，理解 Python 与 CUDA 的边界。
+  \item 最后阅读 \code{csrc/*.cu}，每次只验证一个公式。
+\end{enumerate}
+
+\begin{checkpoint}
+你应该能说清：prefill 为什么适合 FlashAttention，decode 为什么需要 KV Cache，以及“模型”和“运行时”
+为什么不能写在一个文件里。
+\end{checkpoint}
+

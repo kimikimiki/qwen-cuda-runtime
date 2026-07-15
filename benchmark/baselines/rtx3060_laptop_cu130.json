@@ -1,0 +1,75 @@
+{
+  "date": "2026-07-16",
+  "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+  "compute_capability": "8.6",
+  "driver": "581.57",
+  "pytorch": "2.11.0+cu130",
+  "cuda_runtime": "13.0",
+  "nvcc": "13.2",
+  "model": "Qwen3-0.6B",
+  "dtype": "bfloat16",
+  "batch_size": 1,
+  "generation": "greedy, ignore_eos=true",
+  "gpu_exclusive_check": true,
+  "cases": [
+    {
+      "input_length": 128,
+      "output_length": 128,
+      "qwen_cuda_runtime": {
+        "attention_backend": "production",
+        "repeats": 5,
+        "total_seconds": [
+          0.718829766032286,
+          0.7011024830280803,
+          0.7151360670104623,
+          0.7267417359980755,
+          0.7162524290033616
+        ],
+        "median_total_seconds": 0.7162524290033616,
+        "output_tokens_per_second": 178.70794543497354
+      },
+      "vllm": {
+        "version": "0.23.0",
+        "repeats": 3,
+        "total_seconds": [
+          0.7185742990113795,
+          0.7187416890519671,
+          0.7507539139478467
+        ],
+        "median_total_seconds": 0.7187416890519671,
+        "output_tokens_per_second": 178.08901577538134
+      },
+      "ratio": 1.003475394
+    },
+    {
+      "input_length": 1024,
+      "output_length": 128,
+      "qwen_cuda_runtime": {
+        "attention_backend": "production",
+        "repeats": 5,
+        "total_seconds": [
+          0.8570379659649916,
+          0.8358119570184499,
+          0.8517705720150843,
+          0.8483366739819758,
+          0.8551565000088885
+        ],
+        "median_total_seconds": 0.8517705720150843,
+        "output_tokens_per_second": 150.27520814341213
+      },
+      "vllm": {
+        "version": "0.23.0",
+        "repeats": 3,
+        "total_seconds": [
+          0.8576360500301234,
+          0.8599299489869736,
+          0.8510774640017189
+        ],
+        "median_total_seconds": 0.8576360500301234,
+        "output_tokens_per_second": 149.24745758472275
+      },
+      "ratio": 1.006886222
+    }
+  ]
+}
+
