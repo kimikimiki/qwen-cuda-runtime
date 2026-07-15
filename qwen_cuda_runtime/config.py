@@ -70,4 +70,3 @@ class QwenConfig:
             bos_token_id=data["bos_token_id"],
             torch_dtype=dtype,
         )
-

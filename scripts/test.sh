@@ -6,4 +6,3 @@ PYTHON="${PYTHON:-/home/linux/AI_infra/.ai_infra/bin/python}"
 
 cd "${ROOT}"
 PYTHONPATH="${ROOT}" "${PYTHON}" -m pytest tests -q
-

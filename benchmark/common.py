@@ -44,4 +44,3 @@ def write_result(result: dict, output_path: str | Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("RESULT_JSON=" + json.dumps(result, separators=(",", ":")))
-

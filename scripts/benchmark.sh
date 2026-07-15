@@ -12,4 +12,3 @@ PYTHONPATH="${ROOT}" "${PYTHON}" benchmark/benchmark_custom.py \
 PYTHONPATH="${ROOT}" "${PYTHON}" benchmark/benchmark_vllm.py \
   --model "${MODEL}" --input-lengths 128 1024 --output-length 128 --repeats 3
 PYTHONPATH="${ROOT}" "${PYTHON}" benchmark/compare.py
-

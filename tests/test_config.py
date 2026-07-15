@@ -15,4 +15,3 @@ def test_local_qwen_config() -> None:
     assert config.query_size == 2048
     assert config.kv_size == 1024
     assert config.num_hidden_layers == 28
-
