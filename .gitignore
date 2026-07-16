@@ -17,4 +17,7 @@ docs/overleaf/*.log
 docs/overleaf/*.out
 docs/overleaf/*.pdf
 docs/overleaf/*.run.xml
+docs/overleaf/*.synctex.gz
 docs/overleaf/*.toc
+docs/overleaf/*.xdv
+docs/overleaf/chapters/*.aux

@@ -228,8 +228,9 @@ PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python benchmark/compare.py
 ## 学习文档
 
 `docs/overleaf/main.tex` 是可直接上传 Overleaf、使用 XeLaTeX 编译的中文教程。它从 tensor、矩阵乘、
-attention 和 KV Cache 讲起，再逐文件解释本项目，最后给出调试与 benchmark 实验。当前机器没有
-安装 XeLaTeX，因此只完成了源码结构检查，PDF 应在 Overleaf 使用 XeLaTeX 构建。
+attention 和 KV Cache 讲起，再逐文件解释本项目，最后给出调试与 benchmark 实验。当前 WSL 已安装
+`latexmk`、XeLaTeX 和 Biber；可直接使用 LaTeX Workshop 构建，也可在文档目录运行
+`latexmk -xelatex main.tex`。已验证生成 23 页 PDF。
 
 ## 参考资料
 
