@@ -19,6 +19,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", required=True)
     parser.add_argument("--decode-steps", type=int, default=8)
     parser.add_argument("--backend", choices=["native", "production"], default="native")
+    parser.add_argument(
+        "--weight-quantization",
+        choices=["none", "lm_head_int8"],
+        default="none",
+    )
     return parser.parse_args()
 
 
@@ -49,7 +54,11 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    model = QwenForCausalLM.from_pretrained(args.model, attention_backend=args.backend)
+    model = QwenForCausalLM.from_pretrained(
+        args.model,
+        attention_backend=args.backend,
+        weight_quantization=args.weight_quantization,
+    )
     cache = PagedKVCache.allocate(model.config, 1, 512, device="cuda")
     with torch.inference_mode():
         logits = model.prefill(prompt, cache)
@@ -70,6 +79,7 @@ def main() -> None:
         ),
         "decode_steps": args.decode_steps,
         "attention_backend": args.backend,
+        "weight_quantization": args.weight_quantization,
         "reference_tokens": reference_tokens.tolist(),
         "custom_tokens": custom_tokens,
     }

@@ -1,0 +1,47 @@
+{
+  "date": "2026-08-06",
+  "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+  "compute_capability": "8.6",
+  "driver": "581.57",
+  "pytorch": "2.11.0+cu130",
+  "cuda_runtime": "13.0",
+  "nvcc": "13.2",
+  "model": "Qwen3-0.6B",
+  "batch_size": 1,
+  "output_length": 128,
+  "repeats": 5,
+  "gpu_exclusive_check": true,
+  "total_output_tokens_per_second": [
+    {
+      "input_length": 128,
+      "production_bf16": 191.8481,
+      "production_lm_head_w8a16": 211.7466,
+      "vllm_bf16": 160.7732
+    },
+    {
+      "input_length": 1024,
+      "production_bf16": 159.9252,
+      "production_lm_head_w8a16": 173.2156,
+      "vllm_bf16": 143.5807
+    },
+    {
+      "input_length": 4096,
+      "production_bf16": 96.3230,
+      "production_lm_head_w8a16": 100.6424,
+      "vllm_bf16": 101.4952
+    },
+    {
+      "input_length": 8192,
+      "production_bf16": 59.0773,
+      "production_lm_head_w8a16": 60.6389,
+      "vllm_bf16": 66.0977
+    }
+  ],
+  "lm_head_w8a16_quality": {
+    "prompts": 5,
+    "decode_steps": 32,
+    "teacher_forced_top1_match_rate": 0.99375,
+    "mean_first_step_absolute_error": 0.0169981,
+    "max_first_step_absolute_error": 0.1279297
+  }
+}

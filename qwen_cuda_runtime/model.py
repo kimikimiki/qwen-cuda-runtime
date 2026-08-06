@@ -14,6 +14,15 @@ from .config import QwenConfig
 from .runtime.cache import PagedKVCache
 
 
+def quantize_weight_groups(weight: Tensor) -> tuple[Tensor, Tensor]:
+    """Quantize each 128-value weight group to signed INT8 with an FP32 scale."""
+    output_features, input_features = weight.shape
+    grouped = weight.float().view(output_features, input_features // 128, 128)
+    scales = grouped.abs().amax(dim=2).clamp_min(1e-8).div(127)
+    quantized = torch.round(grouped / scales[:, :, None]).clamp(-127, 127)
+    return quantized.to(torch.int8).view_as(weight).contiguous(), scales.contiguous()
+
+
 class PackedLinear(nn.Module):
     """A bias-free inference linear whose packed weight is loaded explicitly."""
 
@@ -73,6 +82,7 @@ class QwenAttention(nn.Module):
         super().__init__()
         self.config = config
         self.attention_backend = attention_backend
+        self.native_attention_mode = "auto"
         self.qkv_proj = PackedLinear(
             config.hidden_size,
             config.query_size + config.kv_size * 2,
@@ -95,7 +105,7 @@ class QwenAttention(nn.Module):
         )
 
     def _project_qkv(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Project once and expose contiguous `[batch, tokens, heads, dim]` views."""
+        """Project once and expose contiguous raw Q/K/V head views."""
         batch, tokens, _ = hidden_states.shape
         packed = self.qkv_proj(hidden_states)
         query, key, value = packed.split(
@@ -110,8 +120,6 @@ class QwenAttention(nn.Module):
         value = value.contiguous().view(
             batch, tokens, self.config.num_key_value_heads, self.config.head_dim
         )
-        query = ops.rms_norm(query, self.q_norm, self.config.rms_norm_eps)
-        key = ops.rms_norm(key, self.k_norm, self.config.rms_norm_eps)
         return query, key, value
 
     def forward(
@@ -129,10 +137,13 @@ class QwenAttention(nn.Module):
     ) -> Tensor:
         """Run Flash SDPA for prefill or paged online-softmax attention for decode."""
         query, key, value = self._project_qkv(hidden_states)
-        query, rotated_key = ops.rope_cache(
+        query, rotated_key = ops.qk_norm_rope_cache(
             query,
             key,
             value,
+            self.q_norm,
+            self.k_norm,
+            self.config.rms_norm_eps,
             cos,
             sin,
             positions,
@@ -165,6 +176,7 @@ class QwenAttention(nn.Module):
                 block_table,
                 context_lens,
                 self.config.attention_scale,
+                self.native_attention_mode,
             )
         return self.o_proj(attention.flatten(2))
 
@@ -218,11 +230,15 @@ class QwenForCausalLM(nn.Module):
         config: QwenConfig,
         device: torch.device | str = "cuda",
         attention_backend: str = "auto",
+        weight_quantization: str = "none",
     ) -> None:
         """Allocate model storage directly on the inference GPU."""
         super().__init__()
         self.config = config
         self.device = torch.device(device)
+        if weight_quantization not in {"none", "lm_head_int8"}:
+            raise ValueError("weight_quantization must be none or lm_head_int8")
+        self.weight_quantization = weight_quantization
         if attention_backend not in {"auto", "native", "production"}:
             raise ValueError("attention_backend must be auto, native, or production")
         self.attention_backend = (
@@ -241,6 +257,8 @@ class QwenForCausalLM(nn.Module):
             dtype=config.torch_dtype,
         )
         self.embed_tokens.weight.requires_grad_(False)
+        self.register_buffer("lm_head_int8", None, persistent=False)
+        self.register_buffer("lm_head_scale", None, persistent=False)
         self.layers = nn.ModuleList(
             [
                 QwenDecoderLayer(config, self.device, self.attention_backend)
@@ -270,6 +288,26 @@ class QwenForCausalLM(nn.Module):
             embedding.cos().to(self.config.torch_dtype).contiguous(),
             embedding.sin().to(self.config.torch_dtype).contiguous(),
         )
+
+    def set_native_attention_mode(self, mode: str) -> None:
+        """Select the native short or long kernel before eager execution or capture."""
+        if mode not in {"auto", "short", "long"}:
+            raise ValueError("native attention mode must be auto, short, or long")
+        for layer in self.layers:
+            layer.self_attn.native_attention_mode = mode
+
+    @torch.no_grad()
+    def _prepare_w8a16_weights(self) -> None:
+        """Build the accepted group-quantized copy of the tied LM head."""
+        self.lm_head_int8, self.lm_head_scale = quantize_weight_groups(
+            self.embed_tokens.weight
+        )
+
+    def _compute_logits(self, hidden_states: Tensor) -> Tensor:
+        """Use W8A16 for one-row logits when enabled, otherwise preserve BF16 cuBLAS."""
+        if self.lm_head_int8 is not None and hidden_states.numel() == self.config.hidden_size:
+            return ops.w8a16_gemv(hidden_states, self.lm_head_int8, self.lm_head_scale)
+        return F.linear(hidden_states, self.embed_tokens.weight)
 
     @torch.inference_mode()
     def load_weights(self, model_path: str | Path) -> None:
@@ -315,6 +353,8 @@ class QwenForCausalLM(nn.Module):
                 layer.post_attention_layernorm,
                 reader.get(f"{prefix}.post_attention_layernorm.weight"),
             )
+        if self.weight_quantization != "none":
+            self._prepare_w8a16_weights()
 
     @classmethod
     def from_pretrained(
@@ -322,12 +362,14 @@ class QwenForCausalLM(nn.Module):
         model_path: str | Path,
         device: torch.device | str = "cuda",
         attention_backend: str = "auto",
+        weight_quantization: str = "none",
     ) -> "QwenForCausalLM":
         """Construct a model, load local safetensors, and switch to evaluation mode."""
         model = cls(
             QwenConfig.from_pretrained(model_path),
             device=device,
             attention_backend=attention_backend,
+            weight_quantization=weight_quantization,
         )
         model.load_weights(model_path)
         return model.eval()
@@ -398,7 +440,7 @@ class QwenForCausalLM(nn.Module):
             input_ids, positions, cache, context_lens, prefill=True
         )
         cache.context_lens.fill_(tokens)
-        return F.linear(hidden_states[:, -1], self.embed_tokens.weight)
+        return self._compute_logits(hidden_states[:, -1])
 
     @torch.inference_mode()
     def decode(self, input_ids: Tensor, cache: PagedKVCache) -> Tensor:
@@ -411,4 +453,4 @@ class QwenForCausalLM(nn.Module):
             input_ids, positions, cache, context_lens, prefill=False
         )
         cache.context_lens.add_(1)
-        return F.linear(hidden_states[:, 0], self.embed_tokens.weight)
+        return self._compute_logits(hidden_states[:, 0])

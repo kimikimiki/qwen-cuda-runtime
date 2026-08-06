@@ -8,12 +8,15 @@ execute_process(
   OUTPUT_STRIP_TRAILING_WHITESPACE
 )
 list(APPEND CMAKE_PREFIX_PATH "${TORCH_PREFIX}")
+# Torch's CMake package reads this environment variable before target properties.
+set(ENV{TORCH_CUDA_ARCH_LIST} "8.6")
 find_package(Torch REQUIRED)
 
 add_library(_C SHARED
   csrc/registration.cpp
   csrc/rms_norm.cu
   csrc/activation.cu
+  csrc/weight_only.cu
   csrc/rope_cache.cu
   csrc/paged_attention.cu
 )

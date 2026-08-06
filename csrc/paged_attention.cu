@@ -4,8 +4,10 @@
 namespace qwen_cuda {
 
 constexpr int kPartitionTokens = 64;
-constexpr int kSingleCtaCapacity = 4096;
-constexpr int kSingleCtaTokens = 192;
+constexpr int kSingleCtaTokens = 256;
+constexpr int kAttentionWarps = 4;
+constexpr int kMaxHeadDim = 256;
+constexpr int kMaxQueryGroups = 4;
 
 /** Translate a logical K coordinate into vLLM's vector-packed cache offset. */
 __device__ __forceinline__ int64_t packed_key_index(
@@ -40,18 +42,9 @@ __device__ __forceinline__ int64_t packed_value_index(
          page_offset;
 }
 
-/** Reduce one maximum value across a warp. */
-__device__ __forceinline__ float warp_max(float value) {
-#pragma unroll
-  for (int offset = kWarpSize / 2; offset > 0; offset /= 2) {
-    value = fmaxf(value, __shfl_down_sync(0xffffffff, value, offset));
-  }
-  return value;
-}
-
+/** Process one short-context KV head while reusing its data across GQA heads. */
 template <typename scalar_t, int MaxValuesPerLane = 8>
-/** Process one short-context query head with a single cooperative CTA. */
-__global__ void single_cta_attention_kernel(
+__global__ void grouped_single_cta_attention_kernel(
     const scalar_t* __restrict__ query,
     const scalar_t* __restrict__ key_cache,
     const scalar_t* __restrict__ value_cache,
@@ -64,119 +57,169 @@ __global__ void single_cta_attention_kernel(
     int vector_width,
     int page_size,
     int max_pages,
-    int single_cta_tokens,
     float scale) {
-  extern __shared__ float logits[];
-  __shared__ float warp_stats[8];
-  const int sample_head = blockIdx.x;
-  const int sample = sample_head / query_heads;
-  const int query_head = sample_head % query_heads;
-  const int kv_head = query_head / (query_heads / kv_heads);
+  __shared__ float partial_output[kAttentionWarps * kMaxQueryGroups * kMaxHeadDim];
+  __shared__ float partial_max[kAttentionWarps * kMaxQueryGroups];
+  __shared__ float partial_sum[kAttentionWarps * kMaxQueryGroups];
+  const int sample_kv_head = blockIdx.x;
+  const int sample = sample_kv_head / kv_heads;
+  const int kv_head = sample_kv_head % kv_heads;
   const int lane = threadIdx.x % kWarpSize;
   const int warp = threadIdx.x / kWarpSize;
-  const int warps = blockDim.x / kWarpSize;
   const int context = context_lens[sample];
-  if (context > single_cta_tokens) {
+  if (context <= 0 || context > kSingleCtaTokens) {
     return;
   }
-  const int values_per_lane = (head_dim + kWarpSize - 1) / kWarpSize;
-  const int64_t query_base = static_cast<int64_t>(sample_head) * head_dim;
 
-  float query_values[MaxValuesPerLane] = {0.0f};
+  const int query_groups = query_heads / kv_heads;
+  const int values_per_lane = (head_dim + kWarpSize - 1) / kWarpSize;
+  float query_values[kMaxQueryGroups][MaxValuesPerLane] = {{0.0F}};
+  float accumulator[kMaxQueryGroups][MaxValuesPerLane] = {{0.0F}};
+  float running_max[kMaxQueryGroups];
+  float running_sum[kMaxQueryGroups];
 #pragma unroll
-  for (int item = 0; item < MaxValuesPerLane; ++item) {
-    const int dim = lane + item * kWarpSize;
-    if (item < values_per_lane && dim < head_dim) {
-      query_values[item] = to_float(query[query_base + dim]);
+  for (int group = 0; group < kMaxQueryGroups; ++group) {
+    running_max[group] = -3.402823466e+38F;
+    running_sum[group] = 0.0F;
+    if (group >= query_groups) {
+      continue;
+    }
+    const int query_head = kv_head * query_groups + group;
+    const int64_t query_base =
+        (static_cast<int64_t>(sample) * query_heads + query_head) * head_dim;
+#pragma unroll
+    for (int item = 0; item < MaxValuesPerLane; ++item) {
+      const int dim = lane + item * kWarpSize;
+      if (item < values_per_lane && dim < head_dim) {
+        query_values[group][item] = to_float(query[query_base + dim]);
+      }
     }
   }
 
-  const int logical_pages = (context + page_size - 1) / page_size;
-  for (int logical_page = 0; logical_page < logical_pages; ++logical_page) {
+  // Warps own disjoint tokens, so each cache element is read only once per CTA.
+  for (int position = warp; position < context; position += kAttentionWarps) {
+    const int logical_page = position / page_size;
+    const int page_offset = position % page_size;
     const int physical_page =
         block_table[static_cast<int64_t>(sample) * max_pages + logical_page];
-    const int valid_tokens = min(page_size, context - logical_page * page_size);
-    for (int page_offset = warp; page_offset < valid_tokens; page_offset += warps) {
-      const int position = logical_page * page_size + page_offset;
+    float key_values[MaxValuesPerLane] = {0.0F};
+    float value_values[MaxValuesPerLane] = {0.0F};
+#pragma unroll
+    for (int item = 0; item < MaxValuesPerLane; ++item) {
+      const int dim = lane + item * kWarpSize;
+      if (item < values_per_lane && dim < head_dim) {
+        const int64_t key_index = packed_key_index(
+            physical_page,
+            kv_head,
+            dim,
+            kv_heads,
+            head_dim,
+            page_size,
+            page_offset,
+            vector_width);
+        const int64_t value_index = packed_value_index(
+            physical_page, kv_head, dim, kv_heads, head_dim, page_size, page_offset);
+        key_values[item] = to_float(key_cache[key_index]);
+        value_values[item] = to_float(value_cache[value_index]);
+      }
+    }
+
+#pragma unroll
+    for (int group = 0; group < kMaxQueryGroups; ++group) {
+      if (group >= query_groups) {
+        continue;
+      }
       float partial_dot = 0.0f;
+#pragma unroll
+      for (int item = 0; item < MaxValuesPerLane; ++item) {
+        if (item < values_per_lane) {
+          partial_dot += query_values[group][item] * key_values[item];
+        }
+      }
+      partial_dot = warp_sum(partial_dot);
+      const float score = __shfl_sync(0xffffffff, partial_dot, 0) * scale;
+      const float next_max = fmaxf(running_max[group], score);
+      const float old_factor = __expf(running_max[group] - next_max);
+      const float new_factor = __expf(score - next_max);
+#pragma unroll
+      for (int item = 0; item < MaxValuesPerLane; ++item) {
+        if (item < values_per_lane) {
+          accumulator[group][item] =
+              accumulator[group][item] * old_factor + value_values[item] * new_factor;
+        }
+      }
+      running_sum[group] = running_sum[group] * old_factor + new_factor;
+      running_max[group] = next_max;
+    }
+  }
+
+  // Materialize only four online-softmax partials, never the context-length logits.
+#pragma unroll
+  for (int group = 0; group < kMaxQueryGroups; ++group) {
+    if (group >= query_groups) {
+      continue;
+    }
+    const int partial_base =
+        (warp * kMaxQueryGroups + group) * kMaxHeadDim;
+#pragma unroll
+    for (int item = 0; item < MaxValuesPerLane; ++item) {
+      const int dim = lane + item * kWarpSize;
+      if (item < values_per_lane && dim < head_dim) {
+        partial_output[partial_base + dim] = accumulator[group][item];
+      }
+    }
+    if (lane == 0) {
+      const int stats_index = warp * kMaxQueryGroups + group;
+      partial_max[stats_index] = running_max[group];
+      partial_sum[stats_index] = running_sum[group];
+    }
+  }
+  __syncthreads();
+
+  // Warp zero merges the four stable softmax states and writes both GQA heads.
+  if (warp == 0) {
+#pragma unroll
+    for (int group = 0; group < kMaxQueryGroups; ++group) {
+      if (group >= query_groups) {
+        continue;
+      }
+      float global_max = -3.402823466e+38F;
+      float denominator = 0.0F;
+      if (lane == 0) {
+#pragma unroll
+        for (int source_warp = 0; source_warp < kAttentionWarps; ++source_warp) {
+          global_max = fmaxf(
+              global_max, partial_max[source_warp * kMaxQueryGroups + group]);
+        }
+#pragma unroll
+        for (int source_warp = 0; source_warp < kAttentionWarps; ++source_warp) {
+          const int stats_index = source_warp * kMaxQueryGroups + group;
+          denominator += partial_sum[stats_index] *
+                         __expf(partial_max[stats_index] - global_max);
+        }
+      }
+      global_max = __shfl_sync(0xffffffff, global_max, 0);
+      denominator = __shfl_sync(0xffffffff, denominator, 0);
+      const int query_head = kv_head * query_groups + group;
+      const int64_t output_base =
+          (static_cast<int64_t>(sample) * query_heads + query_head) * head_dim;
 #pragma unroll
       for (int item = 0; item < MaxValuesPerLane; ++item) {
         const int dim = lane + item * kWarpSize;
         if (item < values_per_lane && dim < head_dim) {
-          const int64_t cache_index = packed_key_index(
-              physical_page,
-              kv_head,
-              dim,
-              kv_heads,
-              head_dim,
-              page_size,
-              page_offset,
-              vector_width);
-          partial_dot += query_values[item] * to_float(key_cache[cache_index]);
+          float numerator = 0.0F;
+#pragma unroll
+          for (int source_warp = 0; source_warp < kAttentionWarps; ++source_warp) {
+            const int stats_index = source_warp * kMaxQueryGroups + group;
+            const int partial_index =
+                (source_warp * kMaxQueryGroups + group) * kMaxHeadDim + dim;
+            numerator += partial_output[partial_index] *
+                         __expf(partial_max[stats_index] - global_max);
+          }
+          output[output_base + dim] = from_float<scalar_t>(numerator / denominator);
         }
       }
-      partial_dot = warp_sum(partial_dot);
-      if (lane == 0) {
-        logits[position] = partial_dot * scale;
-      }
     }
-  }
-  __syncthreads();
-
-  float local_max = -3.402823466e+38F;
-  for (int position = threadIdx.x; position < context; position += blockDim.x) {
-    local_max = fmaxf(local_max, logits[position]);
-  }
-  local_max = warp_max(local_max);
-  if (lane == 0) {
-    warp_stats[warp] = local_max;
-  }
-  __syncthreads();
-  if (warp == 0) {
-    float block_max = lane < warps ? warp_stats[lane] : -3.402823466e+38F;
-    block_max = warp_max(block_max);
-    if (lane == 0) {
-      warp_stats[0] = block_max;
-    }
-  }
-  __syncthreads();
-  const float block_max = warp_stats[0];
-
-  float local_sum = 0.0f;
-  for (int position = threadIdx.x; position < context; position += blockDim.x) {
-    const float probability = __expf(logits[position] - block_max);
-    logits[position] = probability;
-    local_sum += probability;
-  }
-  local_sum = warp_sum(local_sum);
-  if (lane == 0) {
-    warp_stats[warp] = local_sum;
-  }
-  __syncthreads();
-  if (warp == 0) {
-    float block_sum = lane < warps ? warp_stats[lane] : 0.0f;
-    block_sum = warp_sum(block_sum);
-    if (lane == 0) {
-      warp_stats[0] = block_sum;
-    }
-  }
-  __syncthreads();
-  const float inverse_sum = 1.0f / warp_stats[0];
-
-  for (int dim = threadIdx.x; dim < head_dim; dim += blockDim.x) {
-    float accumulator = 0.0f;
-    for (int logical_page = 0; logical_page < logical_pages; ++logical_page) {
-      const int physical_page =
-          block_table[static_cast<int64_t>(sample) * max_pages + logical_page];
-      const int valid_tokens = min(page_size, context - logical_page * page_size);
-      for (int page_offset = 0; page_offset < valid_tokens; ++page_offset) {
-        const int position = logical_page * page_size + page_offset;
-        const int64_t cache_index = packed_value_index(
-            physical_page, kv_head, dim, kv_heads, head_dim, page_size, page_offset);
-        accumulator += logits[position] * to_float(value_cache[cache_index]);
-      }
-    }
-    output[query_base + dim] = from_float<scalar_t>(accumulator * inverse_sum);
   }
 }
 
@@ -411,13 +454,15 @@ __global__ void reduce_partitions_kernel(
 
 }  // namespace qwen_cuda
 
+/** Dispatch the selected native short or split-KV paged-attention path. */
 at::Tensor paged_attention_cuda(
     const at::Tensor& query,
     const at::Tensor& key_cache,
     const at::Tensor& value_cache,
     const at::Tensor& block_table,
     const at::Tensor& context_lens,
-    double scale) {
+    double scale,
+    int64_t mode) {
   for (const auto& named : {std::pair<const at::Tensor&, const char*>(query, "query"),
                             {key_cache, "key_cache"},
                             {value_cache, "value_cache"},
@@ -451,6 +496,7 @@ at::Tensor paged_attention_cuda(
   TORCH_CHECK(block_table.scalar_type() == at::ScalarType::Int, "block_table must be int32");
   TORCH_CHECK(context_lens.scalar_type() == at::ScalarType::Int, "context_lens must be int32");
   TORCH_CHECK(context_lens.numel() == query.size(0), "one context length is required per batch item");
+  TORCH_CHECK(mode >= 0 && mode <= 2, "attention mode must be auto=0, short=1, or long=2");
 
   c10::cuda::CUDAGuard guard(query.device());
   auto output = at::empty_like(query);
@@ -465,27 +511,30 @@ at::Tensor paged_attention_cuda(
       query.scalar_type(),
       "qwen_cuda_paged_attention",
       [&] {
-        const int single_cta_tokens =
-            capacity <= qwen_cuda::kSingleCtaCapacity ? qwen_cuda::kSingleCtaTokens : 0;
-        if (single_cta_tokens > 0) {
-          const int threads = std::max<int64_t>(32, query.size(3));
-          qwen_cuda::single_cta_attention_kernel<scalar_t>
-              <<<sample_heads, threads, capacity * sizeof(float), stream>>>(
-                  query.data_ptr<scalar_t>(),
-                  key_cache.data_ptr<scalar_t>(),
-                  value_cache.data_ptr<scalar_t>(),
-                  block_table.data_ptr<int32_t>(),
-                  context_lens.data_ptr<int32_t>(),
-                  output.data_ptr<scalar_t>(),
-                  query.size(2),
-                  kv_heads,
-                  head_dim,
-                  vector_width,
-                  page_size,
-                  block_table.size(1),
-                  single_cta_tokens,
-                  static_cast<float>(scale));
+        if (mode != 2) {
+          qwen_cuda::grouped_single_cta_attention_kernel<scalar_t>
+              <<<query.size(0) * kv_heads,
+                 qwen_cuda::kAttentionWarps * qwen_cuda::kWarpSize,
+                 0,
+                 stream>>>(
+                    query.data_ptr<scalar_t>(),
+                    key_cache.data_ptr<scalar_t>(),
+                    value_cache.data_ptr<scalar_t>(),
+                    block_table.data_ptr<int32_t>(),
+                    context_lens.data_ptr<int32_t>(),
+                    output.data_ptr<scalar_t>(),
+                    query.size(2),
+                    kv_heads,
+                    head_dim,
+                    vector_width,
+                    page_size,
+                    block_table.size(1),
+                    static_cast<float>(scale));
         }
+        if (mode == 1 || (mode == 0 && capacity <= qwen_cuda::kSingleCtaTokens)) {
+          return;
+        }
+        const int skipped_tokens = mode == 2 ? 0 : qwen_cuda::kSingleCtaTokens;
         auto partial_output = at::empty(
             {sample_heads, max_partitions, query.size(3)},
             query.options().dtype(at::ScalarType::Float));
@@ -510,7 +559,7 @@ at::Tensor paged_attention_cuda(
             page_size,
             block_table.size(1),
             max_partitions,
-            single_cta_tokens,
+            skipped_tokens,
             static_cast<float>(scale));
         qwen_cuda::reduce_partitions_kernel<scalar_t><<<sample_heads, 32, 0, stream>>>(
             partial_output.data_ptr<float>(),
@@ -521,7 +570,7 @@ at::Tensor paged_attention_cuda(
             query.size(2),
             query.size(3),
             max_partitions,
-            single_cta_tokens);
+            skipped_tokens);
       });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return output;

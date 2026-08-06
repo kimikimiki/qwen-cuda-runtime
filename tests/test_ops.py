@@ -54,22 +54,36 @@ def test_silu_mul() -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+def test_w8a16_gemv() -> None:
+    """Check vectorized INT8 weights against explicit group dequantization."""
+    torch.manual_seed(15)
+    input = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randint(-127, 128, (1024, 1024), device="cuda", dtype=torch.int8)
+    scales = torch.rand(1024, 8, device="cuda", dtype=torch.float32) * 0.01
+    dequantized = weight.float().view(1024, 8, 128) * scales[:, :, None]
+    expected = F.linear(input.float(), dequantized.view(1024, 1024)).to(torch.bfloat16)
+    actual = ops.w8a16_gemv(input, weight, scales)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=1e-1)
+
+
 def rotate_half(input: torch.Tensor) -> torch.Tensor:
     """Return the Qwen/Llama half-rotation reference tensor."""
     first, second = input.chunk(2, dim=-1)
     return torch.cat((-second, first), dim=-1)
 
 
-def test_rope_cache_and_paged_attention() -> None:
-    """Validate logical-page writes and online-softmax decode attention together."""
+def test_qk_norm_rope_cache_and_paged_attention() -> None:
+    """Validate fused Q/K normalization, cache writes, and decode attention."""
     torch.manual_seed(17)
-    batch, tokens, query_heads, kv_heads, head_dim = 1, 19, 4, 2, 32
+    batch, tokens, query_heads, kv_heads, head_dim = 1, 19, 4, 2, 128
     page_size = 8
     pages = math.ceil(tokens / page_size)
     dtype = torch.bfloat16
     query = torch.randn(batch, tokens, query_heads, head_dim, device="cuda", dtype=dtype)
     key = torch.randn(batch, tokens, kv_heads, head_dim, device="cuda", dtype=dtype)
     value = torch.randn_like(key)
+    query_weight = torch.randn(head_dim, device="cuda", dtype=dtype)
+    key_weight = torch.randn(head_dim, device="cuda", dtype=dtype)
     positions = torch.arange(tokens, device="cuda", dtype=torch.long).view(1, -1)
     inverse = 1.0 / (10_000 ** (torch.arange(0, head_dim, 2, device="cuda") / head_dim))
     frequencies = torch.outer(torch.arange(tokens, device="cuda"), inverse)
@@ -90,10 +104,13 @@ def test_rope_cache_and_paged_attention() -> None:
     )
     block_table = torch.arange(pages, device="cuda", dtype=torch.int32).view(1, -1)
 
-    rotated_query, rotated_key = ops.rope_cache(
+    rotated_query, rotated_key = ops.qk_norm_rope_cache(
         query,
         key,
         value,
+        query_weight,
+        key_weight,
+        1e-6,
         cos,
         sin,
         positions,
@@ -102,8 +119,16 @@ def test_rope_cache_and_paged_attention() -> None:
         block_table,
         page_size,
     )
-    expected_query = query * cos[None, :, None, :] + rotate_half(query) * sin[None, :, None, :]
-    expected_key = key * cos[None, :, None, :] + rotate_half(key) * sin[None, :, None, :]
+    normalized_query = reference_rms_norm(query, query_weight, 1e-6)
+    normalized_key = reference_rms_norm(key, key_weight, 1e-6)
+    expected_query = (
+        normalized_query * cos[None, :, None, :]
+        + rotate_half(normalized_query) * sin[None, :, None, :]
+    )
+    expected_key = (
+        normalized_key * cos[None, :, None, :]
+        + rotate_half(normalized_key) * sin[None, :, None, :]
+    )
     torch.testing.assert_close(rotated_query, expected_query, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(rotated_key, expected_key, rtol=2e-2, atol=2e-2)
     unpacked_key = key_cache.permute(0, 3, 1, 2, 4).reshape(-1, kv_heads, head_dim)

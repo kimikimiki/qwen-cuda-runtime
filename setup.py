@@ -54,6 +54,7 @@ setup(
                 "csrc/registration.cpp",
                 "csrc/rms_norm.cu",
                 "csrc/activation.cu",
+                "csrc/weight_only.cu",
                 "csrc/rope_cache.cu",
                 "csrc/paged_attention.cu",
             ],
