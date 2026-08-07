@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 from transformers import AutoTokenizer
 
+from . import ops
 from .model import QwenForCausalLM
 from .runtime.cache import PagedKVCache
 
@@ -43,30 +44,38 @@ class CUDAGraphDecodeRunner:
         self.token_history = torch.zeros(
             cache.max_seq_len, dtype=torch.long, device=model.device
         )
-        self.graph = torch.cuda.CUDAGraph()
-        self.logits: Tensor | None = None
-        self.next_token: Tensor | None = None
+        self.graphs: dict[str, torch.cuda.CUDAGraph] = {}
+        self.logits: dict[str, Tensor] = {}
+        self.next_tokens: dict[str, Tensor] = {}
         self._captured = False
 
     @torch.inference_mode()
     def capture(self) -> None:
-        """Warm kernels, capture one autoregressive step, then restore empty state."""
+        """Capture separate short/long native graphs, then restore empty state."""
         if self._captured:
             return
-        self.cache.reset()
-        for _ in range(3):
-            self.model.decode(self.input_ids, self.cache)
-        torch.cuda.synchronize(self.model.device)
-        self.cache.reset()
+        modes = ["short", "long"] if self.model.attention_backend == "native" else ["auto"]
+        for mode in modes:
+            self.model.set_native_attention_mode(mode)
+            self.cache.reset()
+            for _ in range(3):
+                self.model.decode(self.input_ids, self.cache)
+            torch.cuda.synchronize(self.model.device)
+            self.cache.reset()
 
-        with torch.cuda.graph(self.graph):
-            self.logits = self.model.decode(self.input_ids, self.cache)
-            self.next_token = torch.argmax(self.logits, dim=-1)
-            # Context length has already advanced, so it is the absolute slot for next_token.
-            write_index = self.cache.context_lens.to(torch.long)
-            self.token_history.scatter_(0, write_index, self.next_token)
-            self.input_ids.copy_(self.next_token.view(1, 1))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                logits = self.model.decode(self.input_ids, self.cache)
+                next_token = torch.argmax(logits, dim=-1)
+                # The decode step has advanced context_lens to the next output slot.
+                write_index = self.cache.context_lens.to(torch.long)
+                self.token_history.scatter_(0, write_index, next_token)
+                self.input_ids.copy_(next_token.view(1, 1))
+            self.graphs[mode] = graph
+            self.logits[mode] = logits
+            self.next_tokens[mode] = next_token
 
+        self.model.set_native_attention_mode("auto")
         self.cache.reset()
         self.token_history.zero_()
         self.input_ids.zero_()
@@ -83,8 +92,13 @@ class CUDAGraphDecodeRunner:
             raise ValueError("prompt plus output exceeds allocated cache length")
         self.input_ids.copy_(first_token.view(1, 1))
         self.token_history[prompt_length].copy_(first_token.view(()))
-        for _ in range(new_tokens - 1):
-            self.graph.replay()
+        for step in range(new_tokens - 1):
+            if self.model.attention_backend == "native":
+                context = prompt_length + step + 1
+                mode = "short" if context <= ops.NATIVE_SHORT_CONTEXT_TOKENS else "long"
+            else:
+                mode = "auto"
+            self.graphs[mode].replay()
         return self.token_history[prompt_length : prompt_length + new_tokens].cpu()
 
 
@@ -122,10 +136,14 @@ class InferenceEngine:
         use_cuda_graph: bool = True,
         device: str | torch.device = "cuda",
         attention_backend: str = "auto",
+        weight_quantization: str = "none",
     ) -> "InferenceEngine":
         """Load local weights and tokenizer, then create an inference engine."""
         model = QwenForCausalLM.from_pretrained(
-            model_path, device=device, attention_backend=attention_backend
+            model_path,
+            device=device,
+            attention_backend=attention_backend,
+            weight_quantization=weight_quantization,
         )
         tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
         return cls(model, tokenizer, max_seq_len, page_size, use_cuda_graph)

@@ -16,6 +16,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-seq-len", type=int, default=2048)
     parser.add_argument("--eager", action="store_true", help="Disable the CUDA Graph fast path")
     parser.add_argument("--backend", choices=["auto", "native", "production"], default="auto")
+    parser.add_argument(
+        "--weight-quantization", choices=["none", "lm_head_int8"], default="none"
+    )
     return parser.parse_args()
 
 
@@ -27,6 +30,7 @@ def main() -> None:
         max_seq_len=args.max_seq_len,
         use_cuda_graph=not args.eager,
         attention_backend=args.backend,
+        weight_quantization=args.weight_quantization,
     )
     result = engine.generate(args.prompt, args.max_new_tokens, ignore_eos=args.eager is False)
     print(result.text)

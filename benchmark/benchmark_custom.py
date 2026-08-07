@@ -22,6 +22,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--output", default="benchmark/results/custom.json")
     parser.add_argument("--backend", choices=["native", "production"], default="production")
+    parser.add_argument(
+        "--weight-quantization",
+        choices=["none", "lm_head_int8"],
+        default="none",
+    )
     return parser.parse_args()
 
 
@@ -65,7 +70,11 @@ def main() -> None:
     args = parse_args()
     assert_gpu_idle()
     max_seq_len = max(args.input_lengths) + args.output_length + 16
-    model = QwenForCausalLM.from_pretrained(args.model, attention_backend=args.backend)
+    model = QwenForCausalLM.from_pretrained(
+        args.model,
+        attention_backend=args.backend,
+        weight_quantization=args.weight_quantization,
+    )
     cache = PagedKVCache.allocate(model.config, 1, max_seq_len, device=model.device)
     graph_runner = CUDAGraphDecodeRunner(model, cache)
     graph_runner.capture()
@@ -100,6 +109,7 @@ def main() -> None:
         "batch_size": 1,
         "cuda_graph": True,
         "attention_backend": args.backend,
+        "weight_quantization": args.weight_quantization,
         "cases": cases,
     }
     write_result(result, args.output)

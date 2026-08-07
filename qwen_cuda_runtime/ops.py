@@ -16,6 +16,10 @@ except ImportError as error:  # pragma: no cover - exercised only on an unbuilt 
     ) from error
 
 
+NATIVE_SHORT_CONTEXT_TOKENS = 256
+_ATTENTION_MODES = {"auto": 0, "short": 1, "long": 2}
+
+
 @torch.library.custom_op("qwen_cuda::flash_attention", mutates_args=(), device_types="cuda")
 def flash_attention(query: Tensor, key: Tensor, value: Tensor, scale: float) -> Tensor:
     """Delegate causal prefill attention to PyTorch's fused CUDA SDPA backend."""
@@ -114,11 +118,22 @@ def _silu_mul_fake(gate_up: Tensor) -> Tensor:
     return gate_up[..., : gate_up.size(-1) // 2].clone()
 
 
-@torch.library.register_fake("qwen_cuda::rope_cache")
-def _rope_cache_fake(
+@torch.library.register_fake("qwen_cuda::w8a16_gemv")
+def _w8a16_gemv_fake(input: Tensor, weight: Tensor, scales: Tensor) -> Tensor:
+    """Describe the weight-only GEMV output for FakeTensor passes."""
+    del scales
+    output_shape = (*input.shape[:-1], weight.size(0))
+    return torch.empty(output_shape, dtype=input.dtype, device=input.device)
+
+
+@torch.library.register_fake("qwen_cuda::qk_norm_rope_cache")
+def _qk_norm_rope_cache_fake(
     query: Tensor,
     key: Tensor,
     value: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    epsilon: float,
     cos: Tensor,
     sin: Tensor,
     positions: Tensor,
@@ -127,8 +142,9 @@ def _rope_cache_fake(
     block_table: Tensor,
     page_size: int,
 ) -> tuple[Tensor, Tensor]:
-    """Describe rotated query/key outputs while preserving cache mutation metadata."""
-    del value, cos, sin, positions, key_cache, value_cache, block_table, page_size
+    """Describe fused Q/K outputs while preserving cache mutation metadata."""
+    del value, query_weight, key_weight, epsilon, cos, sin
+    del positions, key_cache, value_cache, block_table, page_size
     return torch.empty_like(query), torch.empty_like(key)
 
 
@@ -140,9 +156,10 @@ def _paged_attention_fake(
     block_table: Tensor,
     context_lens: Tensor,
     scale: float,
+    mode: int,
 ) -> Tensor:
     """Describe paged-attention output metadata without reading a cache."""
-    del key_cache, value_cache, block_table, context_lens, scale
+    del key_cache, value_cache, block_table, context_lens, scale, mode
     return torch.empty_like(query)
 
 
@@ -161,10 +178,18 @@ def silu_mul(gate_up: Tensor) -> Tensor:
     return torch.ops.qwen_cuda.silu_mul(gate_up)
 
 
-def rope_cache(
+def w8a16_gemv(input: Tensor, weight: Tensor, scales: Tensor) -> Tensor:
+    """Multiply one BF16 row by INT8 weights with 128-value group scales."""
+    return torch.ops.qwen_cuda.w8a16_gemv(input, weight, scales)
+
+
+def qk_norm_rope_cache(
     query: Tensor,
     key: Tensor,
     value: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    epsilon: float,
     cos: Tensor,
     sin: Tensor,
     positions: Tensor,
@@ -173,11 +198,14 @@ def rope_cache(
     block_table: Tensor,
     page_size: int,
 ) -> tuple[Tensor, Tensor]:
-    """Rotate Q/K and write the rotated K plus V into physical cache pages."""
-    return torch.ops.qwen_cuda.rope_cache(
+    """Fuse Q/K RMSNorm and RoPE while appending K/V to physical cache pages."""
+    return torch.ops.qwen_cuda.qk_norm_rope_cache(
         query,
         key,
         value,
+        query_weight,
+        key_weight,
+        epsilon,
         cos,
         sin,
         positions,
@@ -195,8 +223,13 @@ def paged_attention(
     block_table: Tensor,
     context_lens: Tensor,
     scale: float,
+    mode: str = "auto",
 ) -> Tensor:
-    """Run one decode step with online softmax over non-contiguous cache pages."""
+    """Run the selected online-softmax path over non-contiguous cache pages."""
+    try:
+        mode_id = _ATTENTION_MODES[mode]
+    except KeyError as error:
+        raise ValueError("mode must be auto, short, or long") from error
     return torch.ops.qwen_cuda.paged_attention(
-        query, key_cache, value_cache, block_table, context_lens, scale
+        query, key_cache, value_cache, block_table, context_lens, scale, mode_id
     )

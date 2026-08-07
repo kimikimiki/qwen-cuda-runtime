@@ -25,6 +25,7 @@ __global__ void silu_mul_kernel(
 
 }  // namespace qwen_cuda
 
+/** Launch packed gate/up SwiGLU and return a half-width output tensor. */
 at::Tensor silu_mul_cuda(const at::Tensor& gate_up) {
   qwen_cuda::check_cuda_contiguous(gate_up, "gate_up");
   TORCH_CHECK(gate_up.dim() >= 1, "gate_up must have at least one dimension");

@@ -2,14 +2,15 @@
 
 一个面向学习与性能实验的 Qwen3 推理项目。模型结构使用纯 PyTorch 表达，关键非 GEMM 路径通过
 `TORCH_LIBRARY` 注册为 PyTorch CUDA 算子，并实现了 vLLM 风格的 packed weights、Paged KV
-Cache 与 CUDA Graph decode。
+Cache、双路径 CUDA Graph decode，以及质量门控的 LM-head W8A16。
 
 本项目不是通用服务框架。当前首要目标是本机 `Qwen3-0.6B`、batch size 1、BF16 低延迟推理，
 并用相同 token 输入和输出长度与 vLLM 做可复现对比。
 
 ## 实测结果
 
-测试日期：2026-07-16。GPU 测试前通过 `nvidia-smi` 确认没有其他 compute process。
+测试日期：2026-08-06。GPU 测试前通过 `nvidia-smi` 确认没有其他 compute process；唯一可见进程
+为 WSL 图形显示使用的 Xwayland，不是 CUDA compute process。
 
 | 环境 | 值 |
 |---|---|
@@ -21,18 +22,28 @@ Cache 与 CUDA Graph decode。
 | Workload | batch=1, greedy, ignore EOS, output=128 |
 | 统计 | 每个 shape 预热后取同步运行中位数 |
 
-| Input | Output | qwen-cuda-runtime | vLLM 0.23.0 | Ratio |
-|---:|---:|---:|---:|---:|
-| 128 | 128 | 178.71 token/s | 178.09 token/s | 1.003x |
-| 1024 | 128 | 150.28 token/s | 149.25 token/s | 1.007x |
+下表是完整请求吞吐，包括 prefill 和 128 个输出 token，不是单 kernel 数据：
 
-这里的 `qwen-cuda-runtime` 使用 `production` attention 后端。它由本项目完成模型调度、权重打包、
+| Input | Output | BF16 production | LM-head W8A16 | vLLM 0.23.0 BF16 | W8A16 / vLLM |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 128 | 191.85 token/s | 211.75 token/s | 160.77 token/s | 1.317x |
+| 1024 | 128 | 159.93 token/s | 173.22 token/s | 143.58 token/s | 1.206x |
+| 4096 | 128 | 96.32 token/s | 100.64 token/s | 101.50 token/s | 0.992x |
+| 8192 | 128 | 59.08 token/s | 60.64 token/s | 66.10 token/s | 0.917x |
+
+这里的 `production` attention 后端由本项目完成模型调度、权重打包、
 RoPE/KV 写入、prefill 和 CUDA Graph，但 decode attention 明确复用 vLLM Apache-2.0 的已注册
 `paged_attention_v1` CUDA 算子。仓库同时包含完全由本项目实现的 `native` paged-attention，适合学习
-和修改，但不把它的性能写成与 vLLM 持平。
+和修改，但不把它的性能写成与 vLLM 持平。4K 已基本持平，8K 仍落后约 8.3%，主要差距位于长
+prompt prefill；表格保留这个不利结果。
+
+`LM-head W8A16` 只量化 tied LM head，每 128 个输入通道使用一个 FP32 scale。五类固定提示、每类
+32 步的 teacher-forced top-1 一致率为 99.375%；自由生成仍可能因近似并列 token 分叉，因此它是
+显式可选项，不是默认的“无损量化”。全层 W8A16 只有 96.25% teacher-forced 一致率，已从正式
+代码删除。
 
 原始结果位于 `benchmark/results/`，运行基准后生成；本次版本化样本保存在
-`benchmark/baselines/rtx3060_laptop_cu130.json`。不要只比较单个 kernel 微基准；表格比较的是
+`benchmark/baselines/rtx3060_laptop_cu130_optimized.json`。不要只比较单个 kernel 微基准；表格比较的是
 同模型、同 token IDs、同 batch、同输入/输出长度的完整离线请求。
 
 ## 架构
@@ -49,9 +60,10 @@ qwen-cuda-runtime/
 │   ├── registration.cpp   # TORCH_LIBRARY schema 与 CUDA dispatch
 │   ├── rms_norm.cu        # RMSNorm、fused residual + RMSNorm
 │   ├── activation.cu      # packed SiLU(gate) * up
-│   ├── rope_cache.cu      # RoPE 与 packed K/V page append
-│   └── paged_attention.cu # native 单 CTA / split-KV 双路径
-├── tests/                 # 算子 oracle 与 Hugging Face 整模型对齐
+│   ├── rope_cache.cu      # fused Q/K RMSNorm + RoPE + packed cache append
+│   ├── weight_only.cu     # LM-head group-scaled W8A16 GEMV
+│   └── paged_attention.cu # native grouped short path / split-KV long path
+├── tests/                 # 算子 oracle、整模型对齐与量化质量门控
 ├── benchmark/             # 独占 GPU 的 custom/vLLM 同口径基准
 └── docs/overleaf/         # 可直接上传 Overleaf 的中文学习文档
 ```
@@ -66,6 +78,17 @@ CUDA 算子也不依赖 tokenizer 或请求调度。
 Q、K、V 权重在加载阶段拼为一个矩阵，gate、up 权重也拼为一个矩阵。因此每层从 7 次线性投影
 减少为 4 次：packed QKV、O、packed gate-up、down。GEMM 仍调用 `torch.nn.functional.linear`，
 由 PyTorch 分派到 cuBLAS/CUTLASS，不重复实现已有的高质量 Tensor Core kernel。
+
+项目实测过一个 `16x128` CTA 的 SM86 BF16 WMMA 方案，以及融合 gate/up+SwiGLU 的固定形状方案。
+后者只有 cuBLAS+独立 SwiGLU 的约 70% 性能，因此没有保留慢 kernel。工程结论是按 shape 分派
+成熟 Tensor Core 实现，而不是为了展示 WMMA 指令保留负优化代码。
+
+### Q/K 与 Cache 融合
+
+Qwen3 每层的 Q/K head 都要依次执行 RMSNorm、RoPE，K 还要写 paged cache。当前 kernel 以一个
+warp 处理一个 128 维 head，在寄存器中完成 FP32 平方和归约、归一化和 half-vector RoPE，然后
+直接写 contiguous prefill K 与 packed cache。原来的 Q RMSNorm、K RMSNorm、Q RoPE、K RoPE/cache
+四次遍历被压缩为两个 kernel。
 
 ### 注册 CUDA 算子
 
@@ -105,15 +128,24 @@ x = 16 / element_size
 
 | 后端 | 用途 | 实现 |
 |---|---|---|
-| `native` | 学习、调试、独立运行 | 本仓库 CUDA；短上下文单 CTA，长上下文 split-KV + 二阶段归约 |
+| `native` | 学习、调试、独立运行 | 本仓库 CUDA；短上下文 grouped-GQA CTA，长上下文 split-KV + 二阶段归约 |
 | `production` | 达到生产级 batch-1 吞吐 | 本仓库 packed cache + vLLM 注册的 `paged_attention_v1` |
 | `auto` | 默认 | 安装 vLLM 时选 `production`，否则回退 `native` |
 
 ### CUDA Graph
 
-decode 的 tensor shape 不变，但 token、位置和长度每步变化。项目把这些状态留在 GPU tensor 中，
-捕获一个 decode step；graph 末尾执行 argmax、写 token history、更新下一步 input。固定输出长度的
+decode 的 tensor shape 不变，但 token、位置和长度每步变化。项目把这些状态留在 GPU tensor 中。
+native 后端分别捕获 short/long 两张 graph，主机根据已知 token 位置选择 replay，避免每层同时发射
+一个无效 kernel；graph 末尾执行 argmax、写 token history、更新下一步 input。固定输出长度的
 benchmark 不在每个 token 上执行 `.item()`，避免 CPU/GPU 同步破坏吞吐。
+
+### LM-head W8A16
+
+batch-one decode 的线性层是内存带宽瓶颈，但全层量化没有通过质量门槛。最终仅对 151936x1024 的
+tied LM head 建立 INT8 副本；BF16 embedding 原值仍用于输入和精确回退。一个 warp 负责一个词表
+输出，使用 `int8x4` 与 `bf16x4` 合并加载；每 128 值归约后乘 FP32 group scale，最终写 BF16 logit。
+该形状的 microbenchmark 为约 1.95x，完整请求收益随 attention 占比从短上下文的 10.4% 下降到
+8K 上下文的 2.6%。
 
 ## 环境要求
 
@@ -155,6 +187,7 @@ cmake --build build/cmake -j1
 PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python examples/generate.py \
   --model /home/linux/AI_infra/models/Qwen3-0.6B \
   --backend production \
+  --weight-quantization lm_head_int8 \
   --prompt "用三句话解释什么是 CUDA warp。" \
   --max-new-tokens 64
 ```
@@ -168,6 +201,7 @@ engine = InferenceEngine.from_pretrained(
     "/home/linux/AI_infra/models/Qwen3-0.6B",
     max_seq_len=2048,
     attention_backend="production",
+    weight_quantization="lm_head_int8",  # omit for exact BF16
 )
 result = engine.generate(
     "解释 PagedAttention 为什么能减少 KV Cache 碎片。",
@@ -186,12 +220,16 @@ print(result.decode_tokens_per_second)
 ```bash
 PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m pytest tests -q
 
-PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python tests/validate_model.py \
+PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m tests.validate_model \
   --model /home/linux/AI_infra/models/Qwen3-0.6B \
   --decode-steps 8
+
+PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m tests.validate_quantization \
+  --model /home/linux/AI_infra/models/Qwen3-0.6B \
+  --weight-quantization lm_head_int8 --decode-steps 32
 ```
 
-当前结果：6 个单元测试通过。整模型首 token argmax 与 Hugging Face 一致；native 和 production
+当前结果：7 个单元测试通过。整模型首 token argmax 与 Hugging Face 一致；native 和 production
 后端在连续 8 步中前 7 步一致。BF16 下不同 attention 归约顺序可能让非常接近的候选 token 在后续
 步骤分叉，因此正确性判断同时检查 logits 误差、top-1 和多步 token，而不要求所有实现逐 bit 相同。
 
@@ -200,15 +238,16 @@ PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python tests/validate_model.py \
 脚本启动前会查询 `nvidia-smi --query-compute-apps`，发现其他 compute process 就立即失败。
 
 ```bash
-PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python benchmark/benchmark_custom.py \
+PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m benchmark.benchmark_custom \
   --model /home/linux/AI_infra/models/Qwen3-0.6B \
-  --backend production --input-lengths 128 1024 --output-length 128 --repeats 5
+  --backend production --weight-quantization lm_head_int8 \
+  --input-lengths 128 1024 4096 8192 --output-length 128 --repeats 5
 
-PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python benchmark/benchmark_vllm.py \
+PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m benchmark.benchmark_vllm \
   --model /home/linux/AI_infra/models/Qwen3-0.6B \
-  --input-lengths 128 1024 --output-length 128 --repeats 3
+  --input-lengths 128 1024 4096 8192 --output-length 128 --repeats 5
 
-PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python benchmark/compare.py
+PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m benchmark.benchmark_weight_only
 ```
 
 当前 WSL 驱动不提供 vLLM V2 runner 要求的 UVA，所以 vLLM 基准进程设置
@@ -219,7 +258,8 @@ PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python benchmark/compare.py
 
 - CUDA Graph 生成路径当前只支持 batch size 1 和固定最大输出长度。
 - prefill 当前只支持一个 batch 内等长 prompt，不含 padding mask。
-- 权重只支持 bias-free Qwen3 dense BF16/FP16 safetensors，不支持 MoE、量化和 LoRA。
+- 权重只支持 bias-free Qwen3 dense BF16 safetensors；量化仅支持可选 LM-head W8A16，不支持 MoE、
+  全层量化或 LoRA。
 - `production` attention 对 vLLM 是可选运行时依赖；完全独立部署应选 `native`。
 - native split-KV 支持超出 4096 token 的上下文，但尚未达到 vLLM 长上下文 kernel 的效率。
 - 当前构建只生成 SM86 cubin，不是通用 wheel。
@@ -231,6 +271,10 @@ PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python benchmark/compare.py
 attention 和 KV Cache 讲起，再逐文件解释本项目，最后给出调试与 benchmark 实验。当前 WSL 已安装
 `latexmk`、XeLaTeX 和 Biber；可直接使用 LaTeX Workshop 构建，也可在文档目录运行
 `latexmk -xelatex main.tex`。已验证生成 23 页 PDF。
+
+`docs/blog/README.md` 是本轮深度优化的三篇专栏索引。文章先拆解 Qwen3-0.6B 结构和运行时边界，
+再分析 Q/K 融合、Grouped PagedAttention、双 CUDA Graph、W8A16 与完整 benchmark。图示均为可编辑
+的原生 SVG，文中同时保留失败实验、质量门槛和 8K 长上下文差距。
 
 ## 参考资料
 

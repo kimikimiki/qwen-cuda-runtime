@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="760" viewBox="0 0 1160 760" role="img" aria-labelledby="title desc">
+  <title id="title">Qwen3-0.6B model and runtime layers</title>
+  <desc id="desc">A decoder block data path on the left and the project software layers on the right.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#31536d"/></marker>
+    <style>
+      .bg{fill:#f7f4ec}.panel{fill:#fff;stroke:#19364a;stroke-width:2}.box{fill:#dcecf1;stroke:#31536d;stroke-width:1.5}.hot{fill:#f5c76b;stroke:#8b5b12;stroke-width:1.5}.cuda{fill:#cfe2b8;stroke:#426b2d;stroke-width:1.5}.txt{font:15px ui-monospace,monospace;fill:#162a38}.small{font:13px ui-monospace,monospace;fill:#314b5d}.head{font:bold 20px ui-monospace,monospace;fill:#162a38}.line{stroke:#31536d;stroke-width:2;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect class="bg" width="1160" height="760"/>
+  <text class="head" x="36" y="42">Qwen3-0.6B decoder data path</text>
+  <rect class="panel" x="28" y="62" width="664" height="664" rx="12"/>
+  <rect class="box" x="64" y="92" width="220" height="54" rx="7"/><text class="txt" x="98" y="125">Token Embedding [T,1024]</text>
+  <path class="line" d="M174 146 V178"/>
+  <rect class="box" x="64" y="180" width="220" height="54" rx="7"/><text class="txt" x="100" y="213">RMSNorm + residual</text>
+  <path class="line" d="M174 234 V266"/>
+  <rect class="hot" x="64" y="268" width="220" height="62" rx="7"/><text class="txt" x="91" y="294">Packed QKV GEMM</text><text class="small" x="89" y="315">1024 -&gt; 2048+1024+1024</text>
+  <path class="line" d="M284 299 H330"/>
+  <rect class="cuda" x="332" y="250" width="314" height="98" rx="7"/><text class="txt" x="360" y="277">Fused Q/K RMSNorm + RoPE</text><text class="small" x="360" y="300">Q: 16 heads, K/V: 8 heads</text><text class="small" x="360" y="323">head_dim=128; append paged K/V</text>
+  <path class="line" d="M489 348 V382"/>
+  <rect class="cuda" x="332" y="384" width="314" height="76" rx="7"/><text class="txt" x="365" y="413">Prefill: CUDA SDPA</text><text class="txt" x="365" y="438">Decode: Paged Attention</text>
+  <path class="line" d="M332 422 H284"/>
+  <rect class="hot" x="64" y="392" width="220" height="60" rx="7"/><text class="txt" x="111" y="418">O GEMM</text><text class="small" x="105" y="439">2048 -&gt; 1024</text>
+  <path class="line" d="M174 452 V484"/>
+  <rect class="box" x="64" y="486" width="220" height="54" rx="7"/><text class="txt" x="89" y="519">Add + RMSNorm</text>
+  <path class="line" d="M174 540 V572"/>
+  <rect class="hot" x="64" y="574" width="220" height="72" rx="7"/><text class="txt" x="91" y="600">Packed gate/up GEMM</text><text class="small" x="94" y="622">1024 -&gt; 3072+3072</text>
+  <path class="line" d="M284 610 H332"/>
+  <rect class="cuda" x="334" y="574" width="142" height="72" rx="7"/><text class="txt" x="365" y="605">SiLU x up</text><text class="small" x="359" y="626">registered op</text>
+  <path class="line" d="M476 610 H512"/>
+  <rect class="hot" x="514" y="574" width="132" height="72" rx="7"/><text class="txt" x="543" y="605">Down GEMM</text><text class="small" x="534" y="626">3072 -&gt; 1024</text>
+  <path class="line" d="M580 646 V680 H174 V648"/>
+  <text class="small" x="392" y="704">repeat x 28 layers</text>
+  <text class="head" x="726" y="42">One-way software dependencies</text>
+  <rect class="panel" x="716" y="62" width="416" height="664" rx="12"/>
+  <rect class="box" x="758" y="104" width="330" height="72" rx="7"/><text class="txt" x="884" y="132">engine.py</text><text class="small" x="798" y="156">request state + dual CUDA Graph</text>
+  <path class="line" d="M923 176 V216"/>
+  <rect class="box" x="758" y="218" width="330" height="72" rx="7"/><text class="txt" x="887" y="246">model.py</text><text class="small" x="787" y="270">Qwen graph + packed weight loader</text>
+  <path class="line" d="M923 290 V330"/>
+  <rect class="box" x="758" y="332" width="156" height="88" rx="7"/><text class="txt" x="807" y="362">ops.py</text><text class="small" x="779" y="386">typed boundary</text><text class="small" x="783" y="404">FakeTensor</text>
+  <rect class="box" x="932" y="332" width="156" height="88" rx="7"/><text class="txt" x="970" y="362">cache.py</text><text class="small" x="954" y="386">block table</text><text class="small" x="952" y="404">memory pool</text>
+  <path class="line" d="M836 420 V472"/><path class="line" d="M1010 420 V472"/>
+  <rect class="cuda" x="758" y="474" width="330" height="126" rx="7"/><text class="txt" x="851" y="504">TORCH_LIBRARY CUDA</text><text class="small" x="791" y="530">RMSNorm / SwiGLU / QK fusion</text><text class="small" x="791" y="554">native Paged Attention / W8A16</text><text class="small" x="791" y="578">explicit mutation + dtype contracts</text>
+  <path class="line" d="M923 600 V640"/>
+  <rect class="hot" x="758" y="642" width="330" height="54" rx="7"/><text class="txt" x="812" y="675">CUDA runtime / cuBLAS / vLLM</text>
+</svg>

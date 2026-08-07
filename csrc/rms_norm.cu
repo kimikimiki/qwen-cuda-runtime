@@ -76,6 +76,7 @@ void check_rms_inputs(
 
 }  // namespace qwen_cuda
 
+/** Launch standalone RMSNorm with FP32 reduction and dtype-preserving output. */
 at::Tensor rms_norm_cuda(const at::Tensor& input, const at::Tensor& weight, double eps) {
   qwen_cuda::check_rms_inputs(input, weight, nullptr);
   c10::cuda::CUDAGuard guard(input.device());
@@ -104,6 +105,7 @@ at::Tensor rms_norm_cuda(const at::Tensor& input, const at::Tensor& weight, doub
   return output;
 }
 
+/** Launch fused residual addition and RMSNorm while updating residual in-place. */
 at::Tensor fused_add_rms_norm_cuda(
     const at::Tensor& input,
     at::Tensor& residual,
