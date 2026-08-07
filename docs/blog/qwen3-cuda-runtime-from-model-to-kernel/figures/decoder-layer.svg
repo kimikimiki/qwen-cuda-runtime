@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 900" role="img" aria-labelledby="title desc">
+  <title id="title">Qwen decoder layer data flow</title>
+  <desc id="desc">A complete decoder layer with input normalization, packed QKV, QK normalization, RoPE, GQA attention, output projection, residual, SwiGLU and down projection.</desc>
+  <defs>
+    <marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker>
+    <style>.b{rx:12;stroke:#30434d;stroke-width:2}.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;fill:none;marker-end:url(#a)}.skip{stroke:#d65b3a;stroke-width:2.2;fill:none;marker-end:url(#a)}</style>
+  </defs>
+  <rect width="1000" height="900" fill="#f7f4ed"/>
+  <text x="45" y="42" style="font:700 25px sans-serif;fill:#172831">One decoder layer: every arrow carries a tensor</text>
+  <rect class="b" x="370" y="65" width="260" height="55" fill="#dcecef"/><text class="t" x="500" y="88" text-anchor="middle">X(layer)</text><text class="s" x="500" y="109" text-anchor="middle">[B,S,1024]</text>
+  <path class="a" d="M500 120V155"/>
+  <rect class="b" x="350" y="160" width="300" height="55" fill="#f3dfd6"/><text class="t" x="500" y="193" text-anchor="middle">Input RMSNorm</text>
+  <path class="a" d="M500 215V250"/>
+  <rect class="b" x="310" y="255" width="380" height="62" fill="#e8ecd2"/><text class="t" x="500" y="280" text-anchor="middle">Packed QKV projection</text><text class="s" x="500" y="303" text-anchor="middle">2048 | 1024 | 1024</text>
+  <path class="a" d="M500 317V350"/>
+  <rect class="b" x="285" y="355" width="430" height="62" fill="#f3dfd6"/><text class="t" x="500" y="380" text-anchor="middle">Q/K head RMSNorm + RoPE</text><text class="s" x="500" y="403" text-anchor="middle">16 Q heads, 8 KV heads, D=128</text>
+  <path class="a" d="M500 417V450"/>
+  <rect class="b" x="285" y="455" width="430" height="62" fill="#e4e2ee"/><text class="t" x="500" y="480" text-anchor="middle">GQA attention + paged KV</text><text class="s" x="500" y="503" text-anchor="middle">O=[B,S,2048]</text>
+  <path class="a" d="M500 517V550"/>
+  <rect class="b" x="350" y="555" width="300" height="55" fill="#e8ecd2"/><text class="t" x="500" y="588" text-anchor="middle">O projection</text>
+  <path class="a" d="M500 610V645"/>
+  <circle cx="500" cy="660" r="18" fill="#fff" stroke="#d65b3a" stroke-width="2"/><text class="t" x="500" y="667" text-anchor="middle">+</text>
+  <path class="skip" d="M370 92H160V660H480"/>
+  <text class="s" x="175" y="640">residual 1</text>
+  <path class="a" d="M500 678V710"/>
+  <rect class="b" x="330" y="715" width="340" height="55" fill="#f3dfd6"/><text class="t" x="500" y="748" text-anchor="middle">RMSNorm + packed SwiGLU</text>
+  <path class="a" d="M500 770V800"/>
+  <rect class="b" x="350" y="805" width="300" height="55" fill="#e8ecd2"/><text class="t" x="500" y="838" text-anchor="middle">Down projection</text>
+  <path class="skip" d="M520 678H820V832H650"/>
+  <text class="s" x="700" y="815">residual 2</text>
+  <text class="s" x="690" y="292">GEMM</text><text class="s" x="690" y="585">GEMM</text><text class="s" x="650" y="838">GEMM</text>
+</svg>

@@ -1,0 +1,328 @@
+\chapter{GEMM、Tensor Core 与 LM-head W8A16}
+\label{chap:gemm-w8}
+
+\section{先把 GEMM 的三个维度说清楚}
+
+通用矩阵乘法（GEMM）计算
+
+\begin{equation}
+\tensor{C}_{M\times N}
+=\tensor{A}_{M\times K}\tensor{B}_{K\times N}.
+\end{equation}
+
+每个输出元素：
+
+\begin{equation}
+C_{m,n}=\sum_{k=0}^{K-1}A_{m,k}B_{k,n}.
+\end{equation}
+
+总计算量约为
+
+\begin{equation}
+F_{gemm}=2MNK\ \text{FLOP}.
+\end{equation}
+
+Qwen 线性层中，PyTorch 权重保存为 \shape{[N,K]}，\code{F.linear} 计算
+$A W^{\mathsf T}$，所以 GEMM 的 $B=W^{\mathsf T}$。
+
+\section{Naive GEMM 为什么浪费带宽}
+
+若一个 thread 计算一个 $C_{m,n}$，它循环读取 A 的一行和 B 的一列。相邻输出会重复读取同一 A/B
+元素，却没有显式复用。理想 GEMM 把输出划分为 tile，让一个 CTA 先把 A/B tile 搬到 shared memory，
+多个线程重复使用。
+
+假设 CTA 计算 $M_b\times N_b$ 输出 tile，每次沿 K 读取深度 $K_b$：
+
+\begin{itemize}
+  \item A tile 有 $M_bK_b$ 个元素；
+  \item B tile 有 $K_bN_b$ 个元素；
+  \item 它们贡献 $2M_bN_bK_b$ FLOP；
+  \item A 的每个元素被 $N_b$ 个输出复用；
+  \item B 的每个元素被 $M_b$ 个输出复用。
+\end{itemize}
+
+忽略 C 写回，tile 算术强度近似为
+
+\begin{equation}
+I_{tile}\approx
+\frac{2M_bN_bK_b}
+{e(M_bK_b+K_bN_b)},
+\end{equation}
+
+$e$ 是每元素 bytes。增大 $M_b,N_b$ 可提高复用，但也增加 register/shared memory，可能降低 occupancy。
+
+\section{分层 Tile：CTA、Warp、MMA}
+
+工业 GEMM 通常有三层：
+
+\begin{enumerate}
+  \item \textbf{CTA tile：}一个 block 负责大块 $M_b\times N_b$；
+  \item \textbf{Warp tile：}block 内各 warp 负责子块；
+  \item \textbf{MMA tile：}warp 用 Tensor Core 指令计算固定小 fragment。
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.72]
+  \draw[very thick,fill=soft] (0,0) rectangle (10,6);
+  \node[above] at (5,6) {CTA output tile};
+  \foreach \x in {0,5} {
+    \foreach \y in {0,3} {
+      \draw[thick,fill=accentblue!10] (\x,\y) rectangle (\x+5,\y+3);
+    }
+  }
+  \node at (2.5,4.5) {Warp 0};
+  \node at (7.5,4.5) {Warp 1};
+  \node at (2.5,1.5) {Warp 2};
+  \node at (7.5,1.5) {Warp 3};
+  \foreach \x in {0,1.25,2.5,3.75} {
+    \foreach \y in {3,3.75,4.5,5.25} {
+      \draw[fill=accent!12] (\x,\y) rectangle (\x+1.25,\y+0.75);
+    }
+  }
+  \node[font=\scriptsize] at (2.5,2.55) {each warp contains multiple MMA fragments};
+\end{tikzpicture}
+\captionof{figure}{分层 tile 把 global-memory 复用、warp 分工和 Tensor Core fragment 分开。}
+\end{center}
+
+MMA fragment 的元素分散在 warp 的 32 个 lane register 中，不应把它理解为某一个线程持有完整
+16$\times$16 小矩阵。layout、leading dimension 和数据类型必须符合指令契约。
+
+\section{K 维流水与双缓冲}
+
+GEMM 要沿 K 分块循环。单缓冲顺序是：加载 A/B tile，等待；执行 MMA，等待；再加载下一 tile。
+双缓冲准备 shared buffer 0/1：计算 tile $t$ 时预取 tile $t+1$，尝试重叠 global-memory latency 与
+MMA。
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=0.8cm]
+  \draw[->] (0,0) -- (13,0) node[right] {time};
+  \foreach \i in {0,...,3} {
+    \draw[fill=accentblue!18] (0.6+3*\i,1.5) rectangle (2.0+3*\i,2.2);
+    \node[font=\scriptsize] at (1.3+3*\i,1.85) {load $K_\i$};
+    \draw[fill=accent!18] (1.8+3*\i,0.5) rectangle (4.0+3*\i,1.2);
+    \node[font=\scriptsize] at (2.9+3*\i,0.85) {MMA $K_\i$};
+  }
+  \node[left] at (0,1.85) {copy};
+  \node[left] at (0,0.85) {compute};
+\end{tikzpicture}
+\captionof{figure}{K 流水试图让下一 tile 的搬运与当前 tile 的 MMA 重叠。}
+\end{center}
+
+Ampere 可使用异步 copy 管线，但需要正确 barrier、stage 数和 shared layout。更多 stage 会增加 shared
+memory；若 $M$ 很小，pipeline 建立成本可能无法摊销。
+
+\section{向量化、对齐与 bank conflict}
+
+global load 常用 16-byte vector transaction。要求 tile 起始地址和 leading dimension 对齐，否则需要
+标量尾部或产生额外 transaction。写 shared memory 时还要避免 bank conflict；Tensor Core 常用
+swizzled/padded layout，让不同 lane 在后续 ldmatrix/transpose 访问中落到不同 bank。
+
+这解释了为什么高性能 GEMM 不是“写一个三重循环再改成 MMA”：还要同时解决 global coalescing、
+shared bank、fragment layout、K pipeline、epilogue 和边界 shape。
+
+\section{Occupancy 与 tile 大小的冲突}
+
+大 tile 提高复用，但每 thread 需要更多 accumulator register，每 CTA 需要更多 shared memory。若一个
+SM 只能驻留一个 CTA，memory latency 隐藏能力可能下降；若 register spill，收益更差。实际库按 GPU、
+dtype、$M,N,K$、alignment 和 epilogue 选择 kernel，而不是固定一个 tile。
+
+\section{精度路径应该怎样选}
+
+\begin{longtable}{p{18mm}p{35mm}p{42mm}p{47mm}}
+\toprule
+类型 & 典型输入/累加 & 优点 & 本项目决策 \\
+\midrule
+FP64 & FP64/FP64 & 高精度科学计算 & SM86 吞吐代价大；LLM 默认不使用 \\
+FP32 & FP32/FP32 & 参考和稳定归约 & 用于 reduction/scale，不存整模型 \\
+TF32 & FP32 storage、截短输入/FP32 accumulate & Ampere FP32 GEMM 加速 & 本 BF16 checkpoint 不需要作为默认权重路径 \\
+BF16 & BF16/FP32 & FP32 级指数范围、2-byte storage & 模型默认；prefill GEMM 交给 cuBLAS Tensor Core \\
+FP16 & FP16/FP32 或 FP16 & 尾数多于 BF16、范围较小 & custom op 支持，但当前模型基线是 BF16 \\
+FP8 & FP8/较高精度 & 更低 bytes、更高新硬件吞吐 & SM86 无原生 FP8 Tensor Core；项目不实现 \\
+INT8 & INT8/int32 或解量化 FP32 & 权重 bytes 低 & 仅质量门控后的 LM-head group W8A16 \\
+\bottomrule
+\end{longtable}
+
+“输入低精度、累加高精度”避免长归约立即丢失小项；输出 dtype 还决定下游存储和误差。FP64 不应被
+包装成大模型“更高级”的默认路径，它会显著增加容量和吞吐成本。
+
+\section{本项目为什么让 cuBLAS 负责 BF16 GEMM}
+
+prefill 的 $M=S$ 足够大，成熟库能选择 SM86 BF16 Tensor Core kernel。项目只通过 packed QKV 和
+gate/up 减少 GEMM 次数，不重新实现 cuBLAS 已解决的 tile/pipeline/epilogue。
+
+项目曾实现两种固定 WMMA 实验：
+
+\begin{enumerate}
+  \item 16$\times$128 CTA，8 warp 计算多个 16$\times$16 fragment；
+  \item gate/up 双 accumulator 后直接执行 SwiGLU。
+\end{enumerate}
+
+第二种对 \shape{16x1024 @ 6144x1024\textsuperscript{T}} 的结果：
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+实现 & cuBLAS+SwiGLU & fused WMMA+SwiGLU & custom/cuBLAS \\
+\midrule
+实测 latency & 0.07885 ms & 0.11264 ms & 0.70x \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+16 行太小、barrier/fragment 调度占比高，省下的 activation IO 不足以弥补慢 GEMM。正式仓库删除实验
+源文件。保留负优化代码会增加维护面，并诱导读者把“用了 Tensor Core”当成性能证据。
+
+\section{Decode $M=1$ 为什么是 GEMV 内存墙}
+
+decode 线性层只有一个输入 row：
+
+\begin{equation}
+y_j=\sum_{k=0}^{K-1}x_kW_{j,k}.
+\end{equation}
+
+每个 BF16 权重 2 bytes，只服务这一个输出 token；每权重约 2 FLOP：
+
+\begin{equation}
+I\approx\frac{2\ \mathrm{FLOP}}{2\ \mathrm{bytes}}
+=1\ \mathrm{FLOP/byte}.
+\end{equation}
+
+强行使用要求 $M\ge16$ 的 MMA tile，要么让 15 行空闲，要么复制同一输入，不会减少读取权重。更直接
+的方向是把权重从 BF16 压到 INT8。
+
+\section{为什么优先 LM head}
+
+LM head shape 为 \shape{[151936,1024]}，BF16 大小 296.75 MiB，每个生成 token 都要读。它还天然是
+单 row GEMV，有 151936 个独立输出行，GPU 并行度充足。
+
+短 context 下 attention KV 很小，LM head 占比高；长 context 下 KV 与 prefill 占比增长，LM head
+优化的端到端收益会下降。
+
+\section{128-value group 对称量化}
+
+将每个输出行的 K 维按 128 个值分组。输出行 $j$、group $g$ 的 BF16 权重集合为
+
+\begin{equation}
+\mathcal{W}_{j,g}=\{W_{j,128g},\ldots,W_{j,128g+127}\}.
+\end{equation}
+
+scale：
+
+\begin{equation}
+s_{j,g}=\frac{\max_{w\in\mathcal{W}_{j,g}}|w|}{127}.
+\end{equation}
+
+量化整数：
+
+\begin{equation}
+q_{j,k}=\operatorname{clip}
+\left(\operatorname{round}\left(\frac{W_{j,k}}{s_{j,g(k)}}\right),-127,127\right),
+\end{equation}
+
+其中 $g(k)=\lfloor k/128\rfloor$。近似反量化：
+
+\begin{equation}
+\hat{W}_{j,k}=s_{j,g(k)}q_{j,k}.
+\end{equation}
+
+点积重写为 group sum：
+
+\begin{equation}
+y_j\approx\sum_{g=0}^{K/128-1}s_{j,g}
+\left(\sum_{r=0}^{127}q_{j,128g+r}x_{128g+r}\right).
+\label{eq:w8-group-dot}
+\end{equation}
+
+每行只有一个 scale 的 per-row 量化会让整行最大 outlier 决定步长；分 8 组后，每组独立利用 INT8
+范围，误差更小，scale metadata 仍很少。
+
+\section{W8A16 kernel 的线程映射}
+
+一个 warp 负责一个输出行 $j$，一个 block 有 8 warp，因此 block $b$ 的 warp $w$ 负责
+
+\begin{equation}
+j=8b+w.
+\end{equation}
+
+每 group 128 values，32 lane 每个加载 4 values：
+
+\begin{align}
+\operatorname{vector}&=32g+\operatorname{lane},\\
+\operatorname{weight\_word}&=\text{4 packed INT8},\\
+\operatorname{input\_word}&=\text{4 packed BF16}.
+\end{align}
+
+lane 计算 4 项 FP32 partial，warp shuffle 合并，lane 0 乘该 group 的 FP32 scale 并累加 total：
+
+\begin{lstlisting}[language=C++,caption={一个 group 的 W8A16 点积}]
+const int32_t weight_word = packed_weight[vector]; // 4 x int8
+const uint64_t input_word = packed_input[vector];  // 4 x bf16
+float partial = 0.0F;
+#pragma unroll
+for (int item = 0; item < 4; ++item) {
+  partial = fmaf(float(weight_values[item]),
+                 __bfloat162float(input_values[item]), partial);
+}
+partial = warp_sum(partial);
+if (lane == 0) {
+  total = fmaf(partial, group_scales[row * groups + group], total);
+}
+\end{lstlisting}
+
+它使用普通 CUDA cores 做 BF16-to-FP32 conversion 和 FP32 FMA，不是 INT8 Tensor Core GEMM。
+
+\begin{center}
+\begin{tikzpicture}[scale=0.75]
+  \foreach \l in {0,...,7} {
+    \draw[fill=accentblue!13] (1.6*\l,1.2) rectangle (1.6*\l+1.35,2.0);
+    \node[font=\scriptsize] at (1.6*\l+0.675,1.6) {4 values};
+  }
+  \node[left] at (0,1.6) {lanes 0--31};
+  \draw[decorate,decoration={brace,mirror,amplitude=5pt}]
+    (0,1.0) -- (12.55,1.0) node[midway,below=5pt] {one 128-value group};
+  \node[compute,minimum width=50mm] (reduce) at (6.3,-0.5) {warp reduce $\sum qx$};
+  \node[compute,minimum width=50mm] (scale) at (6.3,-1.8) {$\times s_{j,g}$, accumulate FP32 total};
+  \draw[flow] (6.3,0.9) -- (reduce);
+  \draw[flow] (reduce) -- (scale);
+\end{tikzpicture}
+\captionof{figure}{32 lane 一轮正好覆盖一个 128-value group。图中每格代表 4 个 lane-local values。}
+\end{center}
+
+\section{存储节省的真实口径}
+
+INT8 LM-head weight：
+
+\begin{equation}
+151936\times1024\times1=148.375\ \text{MiB}.
+\end{equation}
+
+每行 8 个 FP32 scale：
+
+\begin{equation}
+151936\times8\times4=4.6367\ \text{MiB}.
+\end{equation}
+
+合计约 153.012 MiB，约为 BF16 LM head 的 51.56\%。但由于 embedding/LM head tied，BF16
+embedding 296.75 MiB 仍保留，INT8 是额外副本。它减少每 token 的 LM-head 读取，不把整个模型常驻
+显存减半。
+
+\section{为什么没有量化全部层}
+
+microbenchmark 中所有 projection shape 的 W8 kernel 都比 BF16 GEMV 快，但全层量化在 5 类 prompt、
+每类 32 步 teacher-forced 验证中只有 96.25\% top-1 一致率，低于 99\% 门槛。LM-head-only 为
+99.375\%，通过门槛。
+
+全层量化误差经过 28 层 residual、attention 和 MLP 传播；LM head 误差只作用于最后 logits。因此
+不能由“单层 MAE 小”推断全模型回答不变。
+
+\begin{codepath}
+量化构建位于 \code{model.py::quantize\_weight\_groups}；kernel 位于
+\code{csrc/weight\_only.cu}；只有 \code{hidden\_states.numel()==1024} 的单 row logits 走 W8A16，
+prefill 其他行和默认模式保留 BF16。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能解释 CTA/warp/MMA tile、K 双缓冲、alignment/bank/occupancy 的相互约束；能说明 $M=1$
+为何不适合强行 WMMA；能从式~\eqref{eq:w8-group-dot} 推导一 warp/row 的 W8A16 kernel，并准确说明
+153 MiB INT8 副本不等于模型显存减半。
+\end{checkpoint}

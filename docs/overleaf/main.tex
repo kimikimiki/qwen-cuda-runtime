@@ -1,13 +1,26 @@
 \documentclass[UTF8,openany,11pt]{ctexbook}
 
-\usepackage[a4paper,margin=2.3cm]{geometry}
-\usepackage{amsmath,amssymb,bm}
-\usepackage{booktabs}
-\usepackage{hyperref}
+\usepackage[a4paper,margin=2.15cm,headheight=15pt]{geometry}
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage{booktabs,longtable,array,multirow}
+\usepackage{graphicx,float,caption,subcaption}
+\usepackage{hyperref,xurl}
 \usepackage{listings}
 \usepackage{xcolor}
 \usepackage{tikz}
-\usetikzlibrary{positioning}
+\usetikzlibrary{
+  arrows.meta,
+  backgrounds,
+  calc,
+  decorations.pathreplacing,
+  fit,
+  matrix,
+  positioning,
+  shapes.geometric
+}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[most]{tcolorbox}
 \usepackage{enumitem}
 \usepackage{fancyhdr}
 \usepackage[backend=biber,style=numeric,sorting=none]{biblatex}
@@ -15,58 +28,124 @@
 
 \definecolor{ink}{HTML}{172121}
 \definecolor{accent}{HTML}{C94C2B}
+\definecolor{accentblue}{HTML}{216778}
 \definecolor{soft}{HTML}{F3EFE7}
+\definecolor{softblue}{HTML}{E8F1F2}
 \definecolor{codegreen}{HTML}{315C45}
-\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,citecolor=accent}
-\setlist{nosep,leftmargin=2em}
+\definecolor{warning}{HTML}{9A4F13}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  urlcolor=accentblue,
+  citecolor=accent,
+  pdftitle={从零理解并实现 Qwen3 CUDA 推理运行时}
+}
+\setlist{topsep=0.4em,itemsep=0.25em,leftmargin=2em}
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{从零实现 Qwen CUDA 推理运行时}
+\fancyhead[L]{从零理解并实现 Qwen3 CUDA 推理运行时}
 \fancyhead[R]{\thepage}
-\setlength{\headheight}{14pt}
 
 \lstdefinestyle{project}{
   backgroundcolor=\color{soft},
   basicstyle=\ttfamily\small,
   keywordstyle=\color{accent}\bfseries,
   commentstyle=\color{codegreen},
-  stringstyle=\color{blue!50!black},
+  stringstyle=\color{accentblue},
   numbers=left,
   numberstyle=\tiny\color{black!45},
   breaklines=true,
+  breakatwhitespace=false,
   frame=single,
   rulecolor=\color{black!15},
   showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
   tabsize=2
 }
 \lstset{style=project}
 
+\tikzset{
+  data/.style={draw,rounded corners,fill=softblue,minimum height=8mm,align=center},
+  compute/.style={draw,rounded corners,fill=accent!12,minimum height=8mm,align=center},
+  storage/.style={draw,cylinder,shape border rotate=90,aspect=0.25,fill=soft,align=center},
+  flow/.style={-{Latex[length=2.2mm]},thick,draw=ink!75},
+  note/.style={font=\small,align=left,text width=42mm}
+}
+
 \newcommand{\code}[1]{\texttt{#1}}
 \newcommand{\shape}[1]{\ensuremath{\mathtt{#1}}}
-\newenvironment{checkpoint}{
-  \begin{quote}\color{ink}\textbf{本节检查点：}
-}{\end{quote}}
+\newcommand{\tensor}[1]{\ensuremath{\bm{#1}}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\bytes}{\operatorname{bytes}}
+\newcommand{\flops}{\operatorname{FLOP}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\rms}{\operatorname{RMS}}
 
-\title{\Huge 从零实现 Qwen CUDA 推理运行时\\[0.8em]
-\Large 纯 PyTorch 模型、注册 CUDA 算子、FlashAttention 与 Paged KV Cache}
-\author{qwen-cuda-runtime 项目学习文档}
-\date{2026 年 7 月}
+\newtcolorbox{intuitionbox}[1][]{
+  colback=softblue,
+  colframe=accentblue,
+  title={直觉解释},
+  fonttitle=\bfseries,
+  #1
+}
+\newtcolorbox{warningbox}[1][]{
+  colback=orange!7,
+  colframe=warning,
+  title={容易混淆},
+  fonttitle=\bfseries,
+  #1
+}
+\newtcolorbox{checkpoint}[1][]{
+  colback=soft,
+  colframe=accent,
+  title={本节检查点},
+  fonttitle=\bfseries,
+  #1
+}
+\newtcolorbox{codepath}[1][]{
+  colback=black!2,
+  colframe=black!35,
+  title={源码对应},
+  fonttitle=\bfseries,
+  #1
+}
+
+\title{\Huge 从零理解并实现 Qwen3 CUDA 推理运行时\\[0.7em]
+\Large 从模型数学、逐层数据流到 PagedAttention、CUDA Graph 与 W8A16}
+\author{qwen-cuda-runtime 项目完整学习文档}
+\date{2026 年 8 月}
 
 \begin{document}
 \frontmatter
 \maketitle
+\chapter*{写给第一次接触大模型推理的读者}
+这不是一份只告诉你“调用哪个 API”的使用手册，而是一份从数字如何流过模型开始，逐步推导到
+CUDA kernel 为什么这样组织的教材。你只需要有一点 C++、CUDA 线程和矩阵乘法基础。所有新符号会在
+第一次出现时解释；所有性能结论都会说明比较对象、输入 shape、计时边界与限制。
+
+文档围绕仓库 \url{https://github.com/kimikimiki/qwen-cuda-runtime} 的实际代码展开。项目专门针对
+Qwen3-0.6B、batch size 1、RTX 3060 Laptop GPU（SM86）低延迟推理，不把局部实验包装成通用框架。
 \tableofcontents
 
 \mainmatter
 \include{chapters/00_roadmap}
-\include{chapters/01_tensor_cuda}
-\include{chapters/02_qwen_math}
-\include{chapters/03_registered_ops}
-\include{chapters/04_paged_kv}
-\include{chapters/05_attention}
-\include{chapters/06_runtime_graph}
-\include{chapters/07_validation_benchmark}
-\include{chapters/08_labs}
+\include{chapters/01_tensor_math}
+\include{chapters/02_cuda_foundation}
+\include{chapters/03_qwen_architecture}
+\include{chapters/04_decoder_layer}
+\include{chapters/05_prefill_decode}
+\include{chapters/06_software_layers}
+\include{chapters/07_performance_model}
+\include{chapters/08_elementwise_fusion}
+\include{chapters/09_qk_rope_cache}
+\include{chapters/10_paged_kv}
+\include{chapters/11_online_softmax}
+\include{chapters/12_native_attention}
+\include{chapters/13_gemm_tensorcore_w8}
+\include{chapters/14_cuda_graph_runtime}
+\include{chapters/15_validation_benchmark}
+\include{chapters/16_code_reading_labs}
 
 \backmatter
 \printbibliography[heading=bibintoc,title={参考资料}]

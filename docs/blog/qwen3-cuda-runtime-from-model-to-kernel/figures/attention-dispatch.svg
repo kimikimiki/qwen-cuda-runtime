@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" role="img" aria-labelledby="title desc">
+  <title id="title">Attention shape dispatch</title>
+  <desc id="desc">Short contexts use one grouped CTA per KV head, while long contexts use many 64-token partitions followed by reduction.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;marker-end:url(#a)}.b{rx:10;stroke:#30434d;stroke-width:1.8}</style></defs>
+  <rect width="1000" height="520" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Dispatch by context length and launch economics</text>
+  <polygon points="500,75 620,145 500,215 380,145" fill="#dcecef" stroke="#30434d" stroke-width="2"/>
+  <text class="t" x="500" y="137" text-anchor="middle">context T</text><text class="s" x="500" y="162" text-anchor="middle">short or long?</text>
+  <path class="a" d="M380 145H245"/><text class="s" x="305" y="130" text-anchor="middle">short</text>
+  <path class="a" d="M620 145H755"/><text class="s" x="695" y="130" text-anchor="middle">long</text>
+  <rect class="b" x="55" y="95" width="190" height="105" fill="#f3dfd6"/><text class="t" x="150" y="125" text-anchor="middle">Grouped CTA</text><text class="s" x="150" y="153" text-anchor="middle">one KV head</text><text class="s" x="150" y="177" text-anchor="middle">two Q heads</text>
+  <rect class="b" x="755" y="95" width="190" height="105" fill="#e8ecd2"/><text class="t" x="850" y="125" text-anchor="middle">Partition stage</text><text class="s" x="850" y="153" text-anchor="middle">64 tokens / warp</text><text class="s" x="850" y="177" text-anchor="middle">write (m,l,o)</text>
+  <path class="a" d="M150 200V275"/><path class="a" d="M850 200V275"/>
+  <rect class="b" x="55" y="280" width="310" height="130" fill="#e4e2ee"/><text class="t" x="210" y="312" text-anchor="middle">Single-stage output</text><text class="s" x="210" y="345" text-anchor="middle">no scratch</text><text class="s" x="210" y="370" text-anchor="middle">no reduction launch</text><text class="s" x="210" y="395" text-anchor="middle">best when fixed cost dominates</text>
+  <rect class="b" x="635" y="280" width="310" height="130" fill="#e4e2ee"/><text class="t" x="790" y="312" text-anchor="middle">Partition reduction</text><text class="s" x="790" y="345" text-anchor="middle">global M=max(mp)</text><text class="s" x="790" y="370" text-anchor="middle">rescale and sum</text><text class="s" x="790" y="395" text-anchor="middle">best when parallelism dominates</text>
+  <path class="a" d="M365 345H480"/><path class="a" d="M635 345H520"/>
+  <rect class="b" x="430" y="320" width="140" height="55" fill="#dcecef"/><text class="t" x="500" y="353" text-anchor="middle">output O</text>
+  <text class="s" x="500" y="470" text-anchor="middle">Threshold is a benchmarked dispatch policy, not a universal constant.</text>
+</svg>

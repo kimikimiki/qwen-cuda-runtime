@@ -1,0 +1,182 @@
+\chapter{软件分层：从 Python 模型到 CUDA Kernel}
+\label{chap:software-layers}
+
+\section{为什么不能把所有代码写进一个 \code{.cu}}
+
+模型、运行时和 kernel 解决的问题不同：
+
+\begin{itemize}
+  \item 模型层知道“这是第 7 层的 attention”，但不应知道 K cache 的字节 offset；
+  \item cache 层知道 page 和 block table，但不应知道 tokenizer 的聊天模板；
+  \item CUDA 层知道 thread、dtype、shape 和指针，但不应读取 safetensors 文件；
+  \item benchmark 层知道计时和 baseline，但不应改变模型数学。
+\end{itemize}
+
+dlog 对 CUB 的分析展示了 Device、Dispatch、Kernel、Agent、Block、Warp、Thread 的单向能力边界
+\cite{dlogcub}。本项目没有复制 CUB 的模板规模，但采用同一原则：变化只影响最接近它的一层。
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm]
+  \node[data,minimum width=83mm] (api) {Public API: InferenceEngine / GenerationResult};
+  \node[compute,below=of api,minimum width=83mm] (engine) {Runtime: tokenizer, PagedKVCache, CUDA Graph};
+  \node[compute,below=of engine,minimum width=83mm] (model) {Model: QwenForCausalLM, layers, packed weights};
+  \node[compute,below=of model,minimum width=83mm] (ops) {Operator boundary: ops.py + TORCH\_LIBRARY schemas};
+  \node[compute,below=of ops,minimum width=83mm] (cuda) {CUDA wrappers, dispatch, kernels, cuBLAS/vLLM optional backend};
+  \draw[flow] (api) -- (engine);
+  \draw[flow] (engine) -- (model);
+  \draw[flow] (model) -- (ops);
+  \draw[flow] (ops) -- (cuda);
+\end{tikzpicture}
+\captionof{figure}{依赖只向下。下层通过 tensor 契约提供能力，不反向依赖业务语义。}
+\end{center}
+
+\section{目录与职责}
+
+\begin{longtable}{p{43mm}p{100mm}}
+\toprule
+路径 & 职责 \\
+\midrule
+\code{qwen\_cuda\_runtime/config.py} & 读取并验证 Qwen3 配置，派生 Q/K/V 宽度和 attention scale \\
+\code{model.py} & 纯 PyTorch 模型、packed weight、safetensors 映射、prefill/decode \\
+\code{runtime/cache.py} & Paged KV Cache 的物理存储、block table 和 context length \\
+\code{engine.py} & tokenizer、生成循环、CUDA Graph capture/replay、阶段计时 \\
+\code{ops.py} & Python 类型边界、可选 vLLM 后端、FakeTensor 实现 \\
+\code{csrc/registration.cpp} & PyTorch schema 与 CUDA implementation 注册 \\
+\code{csrc/ops.h} & C++ wrapper 声明，隔离 registration 与实现 \\
+\code{csrc/*.cu} & 输入验证、shape dispatch、kernel launch 和设备代码 \\
+\code{tests/} & 单算子 oracle、整模型和量化质量门禁 \\
+\code{benchmark/} & GPU 独占检查、同 token 计时和版本化结果 \\
+\bottomrule
+\end{longtable}
+
+\section{PyTorch dispatcher 是什么}
+
+当 Python 调用 \code{torch.ops.qwen\_cuda.rms\_norm}，不是直接用字符串查找一个函数指针。
+PyTorch dispatcher 根据 operator schema 和输入 dispatch key（这里是 CUDA）选择实现。注册分两步
+\cite{pytorchcustomops,pytorchregistration}：
+
+\begin{lstlisting}[language=C++,caption={先定义接口，再绑定 CUDA 实现}]
+TORCH_LIBRARY(qwen_cuda, library) {
+  // Schema 是稳定契约：参数、返回值和 mutation 都写在这里。
+  library.def(
+      "fused_add_rms_norm(Tensor input, Tensor(a!) residual, "
+      "Tensor weight, float eps) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(qwen_cuda, CUDA, library) {
+  // 输入带 CUDA dispatch key 时，调用这个 C++ wrapper。
+  library.impl("fused_add_rms_norm", &fused_add_rms_norm_cuda);
+}
+\end{lstlisting}
+
+\code{Tensor(a!)} 有两个信息：residual 属于别名集合 $a$，并且会被原地修改。若 kernel 修改 tensor
+却漏写 \code{!}，图编译器可能错误地认为旧值仍有效，产生难以复现的错误。
+
+\section{完整调用链}
+
+以融合 Q/K 算子为例：
+
+\begin{enumerate}
+  \item \code{QwenAttention.forward} 调用 \code{ops.qk\_norm\_rope\_cache}；
+  \item Python wrapper 调用 \code{torch.ops.qwen\_cuda.qk\_norm\_rope\_cache}；
+  \item dispatcher 因输入在 CUDA device 选择 CUDA implementation；
+  \item \code{qk\_norm\_rope\_cache\_cuda} 检查 shape、dtype、device、contiguous 和 page layout；
+  \item wrapper 取得 PyTorch 当前 CUDA stream；
+  \item 按 dtype 实例化 FP16 或 BF16 kernel；
+  \item kernel 写回 rotated Q/K，并原地更新 K/V cache；
+  \item C++ wrapper 执行 launch error check，返回两个 tensor。
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[node distance=5mm]
+  \node[data] (py) {model.py};
+  \node[compute,right=of py] (opspy) {ops.py};
+  \node[compute,right=of opspy] (disp) {Dispatcher};
+  \node[compute,right=of disp] (wrap) {C++ wrapper};
+  \node[compute,right=of wrap] (kern) {CUDA kernel};
+  \draw[flow] (py) -- node[above,font=\scriptsize]{Tensor} (opspy);
+  \draw[flow] (opspy) -- node[above,font=\scriptsize]{schema} (disp);
+  \draw[flow] (disp) -- node[above,font=\scriptsize]{CUDA key} (wrap);
+  \draw[flow] (wrap) -- node[above,font=\scriptsize]{stream launch} (kern);
+\end{tikzpicture}
+\captionof{figure}{从模型语义到设备代码，边界上只传 tensor 和标量参数。}
+\end{center}
+
+\section{为什么 host wrapper 必须严格检查}
+
+CUDA 非法地址常在 kernel 启动后异步报告，错误位置可能落到后续无关 API。项目在 host 端检查：
+
+\begin{itemize}
+  \item tensor 是否在 CUDA 且 contiguous；
+  \item dtype 是否为实现支持的 FP16/BF16/INT8/FP32；
+  \item head dimension 是否为专用 kernel 的 128；
+  \item query head 是否能被 KV head 整除；
+  \item key/value cache layout、page size 和 vector width 是否一致；
+  \item position、block table、context length 的整数 dtype 是否正确。
+\end{itemize}
+
+这些检查在 eager 调用或 CUDA Graph capture 时执行；graph replay 直接重放已记录的设备工作，不重复
+执行 Python 和 C++ 参数检查。
+
+\section{当前 stream 为什么是正确性要求}
+
+PyTorch 算子可能运行在非默认 stream。前一个 GEMM 的结果只保证在当前 stream 的顺序中可见。
+wrapper 使用
+
+\begin{lstlisting}[language=C++,caption={在调用者 stream 上启动 kernel}]
+const auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+kernel<<<blocks, threads, shared_bytes, stream>>>(...);
+C10_CUDA_KERNEL_LAUNCH_CHECK();
+\end{lstlisting}
+
+若私自启动到默认 stream，可能在输入尚未写完时读取，或让后续算子在输出尚未完成时读取。
+
+\section{FakeTensor 只描述元数据}
+
+FakeTensor 没有真实数据，只携带 shape、dtype、device 等信息。每个 custom op 注册 fake implementation，
+让图工具推导输出。例如 W8A16 输入 shape 是 \shape{[...,K]}、权重是 \shape{[N,K]}，输出 shape 是
+\shape{[...,N]}：
+
+\begin{lstlisting}[language=Python,caption={W8A16 的 FakeTensor 输出推导}]
+@torch.library.register_fake("qwen_cuda::w8a16_gemv")
+def _w8a16_gemv_fake(input, weight, scales):
+    # Fake 实现不能读取数值，也不能启动 CUDA。
+    del scales
+    output_shape = (*input.shape[:-1], weight.size(0))
+    return torch.empty(output_shape, dtype=input.dtype, device=input.device)
+\end{lstlisting}
+
+对会修改 cache 的算子，schema 负责声明 mutation，fake function 只创建 rotated Q/K 的元数据输出。
+
+\section{为什么保留两套 attention 后端}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+后端 & 实现 & 目的 \\
+\midrule
+\code{native} & 本仓库 grouped/split-KV CUDA & 教学、调试、独立运行和继续优化 \\
+\code{production} & 本仓库 cache + vLLM registered op & batch-one 生产级 decode baseline \\
+\code{auto} & 有 vLLM 选 production，否则 native & 可选依赖与明确回退 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+“项目包含自研 kernel”与“端到端达到 vLLM 性能”是不同陈述。README 的主 benchmark 使用
+production 后端并明确披露 vLLM paged attention；native 路径单独验证，不借用 production 数字。
+
+\section{构建系统}
+
+仓库同时支持 \code{setup.py} 和 CMake。二者编译相同 6 个源文件并固定 SM86。PyTorch wheel 的 CUDA
+runtime、nvcc 与系统 toolkit 可能不在默认路径，因此构建脚本显式发现 CUDA 13 工具链。
+
+\begin{warningbox}
+当前 wheel 只生成 \code{sm\_86} cubin，不是可分发到任意 GPU 的通用 wheel。移植到其他架构必须
+更新 gencode/CMake architectures 并重新验证寄存器、shared memory、Tensor Core dtype 和性能分派。
+\end{warningbox}
+
+\begin{checkpoint}
+你应该能沿 \code{model.py -> ops.py -> registration.cpp -> wrapper -> kernel} 找到一个算子的完整路径，
+解释 mutation schema、当前 stream 和 FakeTensor 各自解决什么问题，并区分 native 与 production
+benchmark 的能力边界。
+\end{checkpoint}

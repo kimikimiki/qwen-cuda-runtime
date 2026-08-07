@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 590" role="img" aria-labelledby="title desc">
+  <title id="title">GEMM hierarchy and W8A16 decode path</title>
+  <desc id="desc">Large prefill matrix multiplication uses CTA, warp and MMA tiles with double buffering, while decode M equals one and benefits from compressed LM-head weights.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;marker-end:url(#a)}.b{rx:10;stroke:#30434d;stroke-width:1.8}</style></defs>
+  <rect width="1000" height="590" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Shape decides whether compute reuse or weight bytes dominate</text>
+  <text class="t" x="250" y="90" text-anchor="middle">Prefill: M=B*S</text>
+  <rect class="b" x="50" y="115" width="400" height="250" fill="#dcecef"/>
+  <rect x="90" y="150" width="320" height="175" fill="#f3dfd6" stroke="#30434d" stroke-width="2"/>
+  <rect x="130" y="180" width="240" height="115" fill="#e8ecd2" stroke="#30434d" stroke-width="2"/>
+  <rect x="180" y="205" width="140" height="65" fill="#e4e2ee" stroke="#30434d" stroke-width="2"/>
+  <text class="s" x="250" y="137" text-anchor="middle">CTA tile: global -&gt; shared</text>
+  <text class="s" x="250" y="173" text-anchor="middle">warp tile: shared -&gt; registers</text>
+  <text class="s" x="250" y="198" text-anchor="middle">MMA tile</text>
+  <text class="s" x="250" y="242" text-anchor="middle">Tensor Core</text>
+  <text class="s" x="250" y="345" text-anchor="middle">reuse A/B across many output elements</text>
+  <text class="t" x="750" y="90" text-anchor="middle">Decode: M=1</text>
+  <rect class="b" x="550" y="115" width="400" height="250" fill="#f3dfd6"/>
+  <rect x="585" y="160" width="330" height="45" fill="#dcecef" stroke="#30434d"/><text class="s" x="750" y="188" text-anchor="middle">BF16 LM head: 296.75 MiB</text>
+  <path class="a" d="M750 205V245"/>
+  <rect x="585" y="250" width="330" height="45" fill="#e8ecd2" stroke="#30434d"/><text class="s" x="750" y="278" text-anchor="middle">INT8 + scales: 153.01 MiB</text>
+  <path class="a" d="M750 295V325"/>
+  <text class="s" x="750" y="345" text-anchor="middle">same dot product, less weight traffic</text>
+  <text class="t" x="75" y="430">K-stage double buffer</text>
+  <rect class="b" x="75" y="455" width="180" height="60" fill="#dcecef"/><text class="s" x="165" y="491" text-anchor="middle">load tile k+1</text>
+  <rect class="b" x="320" y="455" width="180" height="60" fill="#e8ecd2"/><text class="s" x="410" y="491" text-anchor="middle">MMA tile k</text>
+  <path d="M255 485H320" stroke="#d65b3a" stroke-width="6"/>
+  <text class="s" x="285" y="545" text-anchor="middle">overlap latency, spend more shared memory</text>
+  <rect class="b" x="600" y="430" width="330" height="100" fill="#e4e2ee"/><text class="t" x="765" y="462" text-anchor="middle">Rejected experiment</text><text class="s" x="765" y="490" text-anchor="middle">custom WMMA + SwiGLU: 0.70x</text><text class="s" x="765" y="515" text-anchor="middle">deleted after benchmark</text>
+</svg>

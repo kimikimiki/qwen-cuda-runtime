@@ -22,14 +22,20 @@ Cache、双路径 CUDA Graph decode，以及质量门控的 LM-head W8A16。
 | Workload | batch=1, greedy, ignore EOS, output=128 |
 | 统计 | 每个 shape 预热后取同步运行中位数 |
 
-下表是完整请求吞吐，包括 prefill 和 128 个输出 token，不是单 kernel 数据：
+下表是完整请求输出吞吐，即 `128 / (prefill_seconds + decode_seconds)`。它不包含模型加载、
+tokenization 和 detokenization，也不是多用户服务端的 aggregate throughput：
 
-| Input | Output | BF16 production | LM-head W8A16 | vLLM 0.23.0 BF16 | W8A16 / vLLM |
-|---:|---:|---:|---:|---:|---:|
-| 128 | 128 | 191.85 token/s | 211.75 token/s | 160.77 token/s | 1.317x |
-| 1024 | 128 | 159.93 token/s | 173.22 token/s | 143.58 token/s | 1.206x |
-| 4096 | 128 | 96.32 token/s | 100.64 token/s | 101.50 token/s | 0.992x |
-| 8192 | 128 | 59.08 token/s | 60.64 token/s | 66.10 token/s | 0.917x |
+| Input | BF16 production | LM-head W8A16 | vLLM 0.23.0 BF16 | BF16 / vLLM | W8A16 / BF16 | W8A16 / vLLM |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 191.85 token/s | 211.75 token/s | 160.77 token/s | 1.193x | 1.104x | 1.317x |
+| 1024 | 159.93 token/s | 173.22 token/s | 143.58 token/s | 1.114x | 1.083x | 1.206x |
+| 4096 | 96.32 token/s | 100.64 token/s | 101.50 token/s | 0.949x | 1.045x | 0.992x |
+| 8192 | 59.08 token/s | 60.64 token/s | 66.10 token/s | 0.894x | 1.026x | 0.917x |
+
+三种比值不能混用：`BF16 / vLLM` 比较未量化 runtime 与 vLLM；`W8A16 / BF16` 才是启用
+LM-head W8A16 带来的项目内增量；`W8A16 / vLLM` 比较最终可选配置与外部 baseline。因而 W8A16
+自身在四个 prompt 长度上的完整请求加速分别为 `1.104x`、`1.083x`、`1.045x`、`1.026x`，不是
+`1.317x` 到 `0.917x`。
 
 这里的 `production` attention 后端由本项目完成模型调度、权重打包、
 RoPE/KV 写入、prefill 和 CUDA Graph，但 decode attention 明确复用 vLLM Apache-2.0 的已注册
@@ -45,6 +51,10 @@ prompt prefill；表格保留这个不利结果。
 原始结果位于 `benchmark/results/`，运行基准后生成；本次版本化样本保存在
 `benchmark/baselines/rtx3060_laptop_cu130_optimized.json`。不要只比较单个 kernel 微基准；表格比较的是
 同模型、同 token IDs、同 batch、同输入/输出长度的完整离线请求。
+
+旧的 `rtx3060_laptop_cu130.json` 只测试 128/1024 prompt，最大运行长度约为 1168；新基线覆盖到
+8192，`max_model_len=8336`。缓存、CUDA Graph 和 vLLM 运行配置不同，因此不能把两轮比值变化直接
+归因于某个优化。
 
 ## 架构
 
@@ -270,11 +280,13 @@ PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python -m benchmark.benchmark_we
 `docs/overleaf/main.tex` 是可直接上传 Overleaf、使用 XeLaTeX 编译的中文教程。它从 tensor、矩阵乘、
 attention 和 KV Cache 讲起，再逐文件解释本项目，最后给出调试与 benchmark 实验。当前 WSL 已安装
 `latexmk`、XeLaTeX 和 Biber；可直接使用 LaTeX Workshop 构建，也可在文档目录运行
-`latexmk -xelatex main.tex`。已验证生成 23 页 PDF。
+`latexmk -xelatex main.tex`。已验证生成 83 页 PDF，共 17 章；公式、目录、交叉引用、代码清单、
+TikZ/PGFPlots 图和参考文献均已完成本地编译检查。
 
-`docs/blog/README.md` 是本轮深度优化的三篇专栏索引。文章先拆解 Qwen3-0.6B 结构和运行时边界，
-再分析 Q/K 融合、Grouped PagedAttention、双 CUDA Graph、W8A16 与完整 benchmark。图示均为可编辑
-的原生 SVG，文中同时保留失败实验、质量门槛和 8K 长上下文差距。
+`docs/blog/README.md` 指向一篇与学习文档同顺序的完整长文。文章从 tensor 和逐层 Qwen3 数学开始，
+连续推导 Q/K 融合、Paged KV、online softmax、短长 PagedAttention、双 CUDA Graph、GEMM/Tensor
+Core 与 LM-head W8A16，最后解释完整请求 benchmark、三种 ratio、失败实验和 8K 长上下文差距。
+文中 12 张图均为可编辑的原生 SVG。
 
 ## 参考资料
 

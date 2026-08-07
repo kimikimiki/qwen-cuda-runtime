@@ -1,0 +1,248 @@
+\chapter{Native PagedAttention：短长上下文双路径}
+\label{chap:native-attention}
+
+\section{共同输入契约}
+
+native decode attention 只处理每个请求一个新 token：
+
+\begin{align}
+\tensor{Q}&:\shape{[B,1,H_q,D]},\\
+\tensor{K}_{cache}&:\shape{[N_b,H_{kv},D/x,P,x]},\\
+\tensor{V}_{cache}&:\shape{[N_b,H_{kv},D,P]},\\
+\tensor{T}_{block}&:\shape{[B,N_{page/request}]},\\
+\tensor{c}&:\shape{[B]}.
+\end{align}
+
+$N_b$ 是物理 block 数，$\tensor{c}$ 是每个请求的有效 context length。当前 kernel 支持
+$D\le256$ 且能被 32 整除，$G=H_q/H_{kv}\le4$；Qwen3-0.6B 实际为 $D=128,G=2$。
+
+\section{为什么不能只有一个 launch 配置}
+
+短 context 的问题是工作量小、launch 和第二阶段归约占比高；长 context 的问题是 KV 数据多，若每
+head 只有一个 CTA，GPU 上可并行 CTA 太少。项目以 256 tokens 为边界：
+
+\begin{equation}
+\text{path}(S)=
+\begin{cases}
+\text{grouped single CTA},&S\le256,\\
+\text{64-token split-KV},&S>256.
+\end{cases}
+\end{equation}
+
+阈值是当前 SM86、head shape 和实现的工程选择，不是 attention 数学常数。
+
+\section{短路径的 Grid 和 CTA 映射}
+
+grid 有 $BH_{kv}$ 个 block。block $b_k$ 映射为：
+
+\begin{align}
+\operatorname{sample}&=\left\lfloor b_k/H_{kv}\right\rfloor,\\
+\operatorname{kv\_head}&=b_k\bmod H_{kv}.
+\end{align}
+
+一个 block 有 4 个 warp（128 threads），共同处理一个 KV head 及其 $G$ 个 query heads。warp $w$
+处理位置
+
+\begin{equation}
+w,w+4,w+8,\ldots<S.
+\end{equation}
+
+这样四个 warp 的 token 集合互不重叠，合起来覆盖 $0\ldots S-1$。
+
+\begin{center}
+\begin{tikzpicture}[node distance=5mm]
+  \node[data,minimum width=80mm] (kv) {One KV head: tokens $0\ldots S-1$};
+  \node[compute,below left=8mm and -5mm of kv,minimum width=28mm] (w0) {Warp 0\\0,4,8,...};
+  \node[compute,right=of w0,minimum width=28mm] (w1) {Warp 1\\1,5,9,...};
+  \node[compute,right=of w1,minimum width=28mm] (w2) {Warp 2\\2,6,10,...};
+  \node[compute,right=of w2,minimum width=28mm] (w3) {Warp 3\\3,7,11,...};
+  \node[compute,below=12mm of w1,minimum width=66mm] (merge) {Shared partials + warp 0 merge\\for query heads $2j$ and $2j+1$};
+  \draw[flow] (kv) -- (w0);
+  \draw[flow] (kv) -- (w1);
+  \draw[flow] (kv) -- (w2);
+  \draw[flow] (kv) -- (w3);
+  \draw[flow] (w0) -- (merge);
+  \draw[flow] (w1) -- (merge);
+  \draw[flow] (w2) -- (merge);
+  \draw[flow] (w3) -- (merge);
+\end{tikzpicture}
+\captionof{figure}{短路径：四个 warp 分 token，CTA 内合并 online-softmax 状态。}
+\end{center}
+
+\section{每个 lane 保存什么}
+
+$D=128$ 时，每 lane 保存每个 query group 的 4 个 query 值和 4 个 output accumulator：
+
+\begin{equation}
+\operatorname{dim}=\operatorname{lane}+32\times\operatorname{item},
+\quad 0\le\operatorname{item}<4.
+\end{equation}
+
+每个 warp 处理一个 token 时，32 lane 合作读取完整 128 维 K 和 V。对 group $g=0,1$：
+
+\begin{enumerate}
+  \item 每 lane 计算 4 个 $q_rk_r$ 的局部和；
+  \item warp shuffle 得到完整 dot product；
+  \item 全 warp 收到 score；
+  \item 每 lane 用同一 $\alpha,\beta$ 更新自己的 4 个 output dimensions。
+\end{enumerate}
+
+K/V 只加载一次，然后在 group loop 中被两个 query head 复用。
+
+\begin{lstlisting}[language=C++,caption={一份 K/V 服务多个 GQA query}]
+// key_values/value_values 只在 group loop 外加载一次。
+for (int group = 0; group < query_groups; ++group) {
+  float partial_dot = 0.0f;
+  for (int item = 0; item < values_per_lane; ++item) {
+    partial_dot += query_values[group][item] * key_values[item];
+  }
+  partial_dot = warp_sum(partial_dot);
+  const float score = __shfl_sync(0xffffffff, partial_dot, 0) * scale;
+  // 用 group 自己的 m/l/o 更新 online softmax。
+}
+\end{lstlisting}
+
+若按 query head 启动独立 block，同一 K/V 会读两次。grouped 映射把 GQA 的数学共享转化为真实 load
+复用。
+
+\section{四个 warp 的状态如何合并}
+
+每个 warp、每个 group 得到 $(m_{w,g},\ell_{w,g},\tensor{o}_{w,g})$。shared memory 保存：
+
+\begin{align}
+\text{partial output}&:[4,G_{max},D],\\
+\text{partial max}&:[4,G_{max}],\\
+\text{partial sum}&:[4,G_{max}].
+\end{align}
+
+$G_{max}=4,D_{max}=256$ 是编译期容量。当前 D=128/G=2 只使用其中一部分，但静态上限简化模板。
+warp 0 按第~\ref{chap:online-softmax}章的 partition 合并公式，输出两个 query heads。
+
+shared partial output 最大占
+
+\begin{equation}
+4\times4\times256\times4=16384\ \text{bytes},
+\end{equation}
+
+另有少量 max/sum。它避免 global scratch，但占用每 CTA shared memory。
+
+\section{短路径边界条件}
+
+context $S\le0$ 或 $S>256$ 时整个 CTA 统一 return。因为同一 CTA 只服务一个 sample/kv head，所有
+thread 读到相同 context，不会出现一部分线程 return、另一部分进入 \code{\_\_syncthreads()} 的死锁。
+
+block table 给出的 physical page 当前假设有效；写 cache wrapper 已检查范围，但 attention reader 若
+未来支持动态 allocator，还应对分配状态建立更强的 host invariant。
+
+\section{长路径：64-token partition}
+
+长路径 partition size 固定为 64：
+
+\begin{equation}
+N_p=\left\lceil\frac{S_{capacity}}{64}\right\rceil.
+\end{equation}
+
+grid 有 $BH_{kv}N_p$ 个 block，每 block 只有一个 32-thread warp，负责一个
+$(sample,kv\_head,partition)$。partition $p$ 的 token 范围：
+
+\begin{align}
+t_{begin}&=64p,\\
+t_{end}&=\min(S,64(p+1)).
+\end{align}
+
+若 $t_{begin}\ge S$，该 partition 把 scratch 写成“空状态”：max $=-\infty$、sum $=0$、output $=0$。
+这样第二阶段可以固定遍历 capture 时的最大 partition 数，CUDA Graph shape 不随实际 context 变化。
+
+\section{跨 page 扫描}
+
+一个 64-token partition 可能跨多个 16-token page。先求：
+
+\begin{align}
+\operatorname{first\_page}&=\left\lfloor t_{begin}/P\right\rfloor,\\
+\operatorname{last\_page}&=\left\lceil t_{end}/P\right\rceil.
+\end{align}
+
+对每个逻辑 page 读取 physical page，然后限制页内 token begin/end。这样热循环在 page 内连续，不为
+每个 token 重复完整边界推导。
+
+\section{第二阶段 Reduction}
+
+第一阶段写三个 FP32 scratch tensor：
+
+\begin{align}
+\tensor{O}_{part}&:\shape{[BH_q,N_p,D]},\\
+\tensor{M}_{part}&:\shape{[BH_q,N_p]},\\
+\tensor{L}_{part}&:\shape{[BH_q,N_p]}.
+\end{align}
+
+第二阶段 grid 有 $BH_q$ 个 block，每 block 一个 warp，遍历 partition，先求 global max，再求 global
+denominator 和每个 dimension numerator，最后写 BF16/FP16 output。
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm and 8mm]
+  \node[data] (cache) {Paged K/V};
+  \node[compute,right=of cache] (p0) {Partition 0};
+  \node[compute,above=of p0] (p1) {Partition 1};
+  \node[compute,below=of p0] (pn) {Partition $N_p-1$};
+  \node[storage,right=12mm of p0] (scratch) {FP32 partial\\$M,L,O$};
+  \node[compute,right=of scratch] (reduce) {Reduce\\partitions};
+  \node[data,right=of reduce] (out) {Output};
+  \draw[flow] (cache) -- (p0);
+  \draw[flow] (cache) -- (p1);
+  \draw[flow] (cache) -- (pn);
+  \draw[flow] (p0) -- (scratch);
+  \draw[flow] (p1) -- (scratch);
+  \draw[flow] (pn) -- (scratch);
+  \draw[flow] (scratch) -- (reduce);
+  \draw[flow] (reduce) -- (out);
+\end{tikzpicture}
+\captionof{figure}{长路径用更多 CTA 换并行度，再以一轮稳定归约合并。}
+\end{center}
+
+\section{Auto、Short、Long 三种 mode}
+
+eager \code{auto} 可以同时 launch short/long kernel，kernel 根据 context/capacity return。这样接口简单，
+但每层可能多一个无效 launch。CUDA Graph runner 因 host 已知当前生成步的 context，分别 capture：
+
+\begin{itemize}
+  \item \code{short} graph：只启动 short kernel；
+  \item \code{long} graph：只启动 partition + reduction；
+  \item host 在 replay 前用整数 $S\le256$ 选择图。
+\end{itemize}
+
+选择发生在 graph replay 粒度，不进入每层设备分支。production backend 只 capture 一张图，因为 vLLM
+算子负责自己的内部 dispatch。
+
+\section{为什么 threshold 不能只看实际 context tensor}
+
+CUDA Graph capture 要固定 operator 拓扑和 allocation shape。native wrapper 的 scratch shape 根据
+cache capacity 计算，不根据 GPU 上动态 context 改变。双 graph 让拓扑固定，同时允许 host 根据已知
+生成步选择。若要支持连续 batching、每个 sample 不同长度，就需要更复杂的 bucket/graph 管理。
+
+\section{Native 与 Production 的诚实边界}
+
+native kernel 是完整可运行的本仓库实现；production backend 复用 vLLM 0.23 注册的
+\code{paged\_attention\_v1}。主表报告 production，是为了比较整体模型调度、融合、LM head 和图路径；
+不能把主表数字写成“native attention 超过 vLLM”。
+
+\section{进一步优化方向}
+
+\begin{itemize}
+  \item 用 profiler 检查 K/V load transaction 与 L2 hit；
+  \item 为 $G,D,P$ 建立模板 specialization，移除未用静态容量；
+  \item 调节 64-token partition，平衡 CTA 数与 scratch/reduction；
+  \item 使用 vector load 或 cp.async，但要证明 cache layout 和对齐满足；
+  \item 为 batch $>1$ 建立按长度 bucket 与 workload-aware dispatch；
+  \item 用 Nsight Compute 检查 register、occupancy 和 memory throughput，而不是只看 wall time。
+\end{itemize}
+
+\begin{codepath}
+短 kernel 是 \code{grouped\_single\_cta\_attention\_kernel}；长第一阶段是
+\code{partition\_attention\_kernel}；第二阶段是 \code{reduce\_partitions\_kernel}；host dispatch
+位于 \code{paged\_attention\_cuda}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能从 blockIdx 推导 short/long kernel 负责的 sample、KV head 和 token 范围；解释 GQA load
+复用、shared partial 合并和 split-KV scratch；并知道双 CUDA Graph 为什么比每层无效 launch 更合理。
+\end{checkpoint}

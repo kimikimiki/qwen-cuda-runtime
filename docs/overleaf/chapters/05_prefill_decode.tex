@@ -1,0 +1,202 @@
+\chapter{自回归生成、Prefill 与 Decode}
+\label{chap:prefill-decode}
+
+\section{为什么生成必须循环}
+
+语言模型把联合概率分解为条件概率：
+
+\begin{equation}
+P(t_1,t_2,\ldots,t_n)
+=\prod_{i=1}^{n}P(t_i\mid t_1,\ldots,t_{i-1}).
+\end{equation}
+
+生成第 $i$ 个 token 必须先知道前 $i-1$ 个 token，因此 token 之间不能完全并行。一个 batch-one
+greedy 生成循环是：
+
+\begin{lstlisting}[language=Python,caption={省略停止条件后的自回归循环}]
+# prompt_ids 已经包含完整用户提示。
+logits = model.prefill(prompt_ids, cache)
+token = logits.argmax(dim=-1)  # prefill 同时产生第 1 个输出 token
+
+for _ in range(max_new_tokens - 1):
+    # decode 每次只输入上一步新产生的一个 token。
+    logits = model.decode(token.view(1, 1), cache)
+    token = logits.argmax(dim=-1)
+\end{lstlisting}
+
+\section{Prefill：并行处理整个 prompt}
+
+设 prompt 长度为 $S$。prefill 输入 shape 是 \shape{[B,S]}，embedding 后是
+\shape{[B,S,1024]}。所有 token 的线性层可以一次 GEMM 完成，$M=BS$；attention 需要处理因果
+$S\times S$ 关系，同时把每层所有位置的 K/V 写入 cache。
+
+若朴素实现显式生成每层每个 head 的 score matrix，元素数为
+
+\begin{equation}
+N_{score}=BH_qS^2.
+\end{equation}
+
+batch 1、BF16 时单层 score 存储量为
+
+\begin{equation}
+M_{score}=2H_qS^2\ \text{bytes}.
+\end{equation}
+
+\begin{center}
+\begin{tabular}{rrr}
+\toprule
+$S$ & 单层 score 元素数 & BF16 存储量 \\
+\midrule
+128 & 262144 & 0.5 MiB \\
+1024 & 16777216 & 32 MiB \\
+4096 & 268435456 & 512 MiB \\
+8192 & 1073741824 & 2048 MiB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+6 GiB GPU 无法承受 8K 时把多份 2 GiB 中间 tensor 同时留在显存。项目调用 PyTorch SDPA，让后端选择
+FlashAttention 类 IO-aware fused kernel，分块计算并避免物化完整 score matrix
+\cite{flashattention,flashattention2}。
+
+\section{Decode：每步一个 token，却读取全部历史}
+
+prefill 结束后，KV Cache 已包含 $0,\ldots,S-1$。第一次 decode 输入上一步生成的 token，position
+为 $S$，只新增一个 Q/K/V，但 attention 要读取位置 $0,\ldots,S$ 的历史 K/V。
+
+decode 第 $t$ 步单层 attention 的理想 K/V 读取量为
+
+\begin{equation}
+M_{read,layer}(t)
+=2\times t\times H_{kv}\times D\times2\ \text{bytes}.
+\end{equation}
+
+第一个 2 表示 K 和 V，最后一个 2 表示 BF16 bytes。代入 $H_{kv}=8,D=128$：
+
+\begin{equation}
+M_{read,layer}(t)=4096t\ \text{bytes}.
+\end{equation}
+
+28 层在 $t=8192$ 时理想 K/V 读取约为
+
+\begin{equation}
+28\times4096\times8192=939524096\ \text{bytes}=896\ \text{MiB/token}.
+\end{equation}
+
+这还没计算权重读取。因此长上下文 decode 的瓶颈会从固定权重流量逐渐转向 KV Cache 和 attention。
+
+\section{为什么必须保存 KV Cache}
+
+若不保存历史 K/V，第 $t$ 步需要重新对前 $t$ 个 token 执行 K/V projection。生成 $T$ 步的重复工作
+大致累加为
+
+\begin{equation}
+1+2+\cdots+T=\frac{T(T+1)}{2}=O(T^2).
+\end{equation}
+
+保存 cache 后，每步只投影 1 个新 token，K/V projection 变为 $O(T)$；attention 读取历史仍随
+context 增长，这是自回归 exact attention 无法凭 cache 消除的部分。
+
+\section{KV Cache 容量}
+
+每个位置、每层保存 K/V：
+
+\begin{equation}
+M_{KV}=2\times L\times S\times H_{kv}\times D\times2\ \text{bytes}.
+\label{eq:kv-size}
+\end{equation}
+
+代入本模型后：
+
+\begin{center}
+\begin{tabular}{rr}
+\toprule
+最大序列长度 $S$ & BF16 KV Cache \\
+\midrule
+128 & 14 MiB \\
+1024 & 112 MiB \\
+4096 & 448 MiB \\
+8192 & 896 MiB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+GQA 的 $H_{kv}=8$ 已经比 16 个独立 KV head 节省一半。Paged KV Cache 不改变式~\eqref{eq:kv-size}
+中的有效数据量，它解决的是分配、碎片和逻辑位置到物理存储的映射。
+
+\section{两阶段时间线}
+
+\begin{center}
+\begin{tikzpicture}[x=0.9cm,y=0.9cm]
+  \draw[->] (0,0) -- (15,0) node[right] {time};
+  \draw[fill=accentblue!20] (0.5,0.3) rectangle (5.2,1.2);
+  \node at (2.85,0.75) {Prefill: $S$ tokens in parallel};
+  \foreach \i in {0,...,8} {
+    \draw[fill=accent!15] (5.5+0.95*\i,0.3) rectangle (6.25+0.95*\i,1.2);
+    \node[font=\scriptsize] at (5.875+0.95*\i,0.75) {D\i};
+  }
+  \node[below] at (2.85,0.1) {produces output token 1};
+  \node[below] at (9.4,0.1) {one new token per decode step};
+\end{tikzpicture}
+\captionof{figure}{Prefill 只执行一次；decode latency 会重复 $T-1$ 次。}
+\end{center}
+
+短 prompt 下，固定的 LM head、linear weights 和 launch 成本占比大；长 prompt 下，prefill 的二次
+attention 工作和 decode 的 KV 读取占比上升。因此“优化一个固定 GEMV”不可能让所有上下文都保持
+同样加速比。
+
+\section{三个不能混用的性能指标}
+
+设 prefill 时间为 $t_p$，decode 生成剩余 $T-1$ 个 token 的时间为 $t_d$。
+
+\textbf{Time to first token（TTFT）}近似为
+
+\begin{equation}
+\mathrm{TTFT}=t_p.
+\end{equation}
+
+\textbf{纯 decode 吞吐}为
+
+\begin{equation}
+R_{decode}=\frac{T-1}{t_d}.
+\end{equation}
+
+\textbf{完整请求输出吞吐}为
+
+\begin{equation}
+R_{request}=\frac{T}{t_p+t_d}.
+\label{eq:request-throughput}
+\end{equation}
+
+分子只包含输出 token，不包含 $S$ 个输入 token。本项目 README 主表报告
+式~\eqref{eq:request-throughput}，因为它同时惩罚慢 prefill 和慢 decode；但它不是多用户服务端的
+requests/s 或 aggregate throughput。
+
+\begin{warningbox}
+完整请求 benchmark 不包含模型加载、tokenization 和 detokenization。custom runtime 在 prompt
+tensor 创建和 cache reset 后开始计时；vLLM 在 \code{llm.generate} 调用前开始计时。因此它是同 token
+离线推理比较，不是 HTTP 服务端端到端延迟。
+\end{warningbox}
+
+\section{为什么两轮 baseline 不能直接相除}
+
+旧基线只测试 $S\in\{128,1024\}$，运行时按最大输入 1024 配置；新基线测试到 8192，
+\code{max\_model\_len} 和 cache 容量变为 8336。vLLM 的图、缓存和调度配置会随最大长度变化，笔记本
+功耗/温度也可能变化。因此：
+
+\begin{itemize}
+  \item 同一轮中 BF16、W8A16、vLLM 的比值可以报告；
+  \item 旧轮与新轮的比值只能说明环境观测变化，不能归因于某个 kernel；
+  \item W8A16 自身增量必须计算 $R_{W8}/R_{BF16}$，不能拿 $R_{W8}/R_{vLLM}$ 冒充量化加速。
+\end{itemize}
+
+\begin{codepath}
+\code{QwenForCausalLM.prefill} 生成 positions $0\ldots S-1$ 并填满 cache；
+\code{decode} 从 GPU 上的 \code{context\_lens} 取得当前位置并追加 1。
+计时边界位于 \code{benchmark/benchmark\_custom.py::run\_case}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能解释为何 prefill 适合大 GEMM/FlashAttention、decode 适合 KV Cache/GEMV 优化；能从模型维度
+推导 8K KV Cache 为 896 MiB；并能区分 TTFT、decode token/s 和完整请求输出 token/s。
+\end{checkpoint}

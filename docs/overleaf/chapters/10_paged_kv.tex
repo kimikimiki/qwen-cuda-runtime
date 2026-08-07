@@ -1,0 +1,203 @@
+\chapter{Paged KV Cache：逻辑连续，物理分页}
+\label{chap:paged-kv}
+
+\section{连续 KV Cache 的两个问题}
+
+如果每个请求都预留最大长度的连续 K/V：短请求会浪费大部分空间；不同请求结束时间不同会形成外部
+碎片。如果按需扩容连续数组，则需要重新分配和复制已有 K/V，decode latency 不稳定。
+
+PagedAttention 借鉴操作系统虚拟内存：序列在逻辑上连续，物理存储被拆成固定大小 block/page，
+block table 负责翻译\cite{pagedattention}。
+
+\begin{intuitionbox}
+书的页码 0、1、2、3 是逻辑顺序；你可以把四页复印件分别放进抽屉 7、2、9、4。阅读时查一张
+“页码到抽屉号”的表，内容仍按 0、1、2、3 连续。block table 就是这张表。
+\end{intuitionbox}
+
+\section{地址翻译逐步推导}
+
+page size 为 $P=16$。位置 $p$ 先分成逻辑页和页内 offset：
+
+\begin{align}
+\ell&=\left\lfloor\frac{p}{P}\right\rfloor,\\
+o&=p-P\ell=p\bmod P.
+\end{align}
+
+请求 $b$ 的 block table 给出物理页：
+
+\begin{equation}
+q=\operatorname{block\_table}[b,\ell].
+\end{equation}
+
+例如 $p=37,P=16$：
+
+\begin{equation}
+\ell=\lfloor37/16\rfloor=2,\qquad o=37\bmod16=5.
+\end{equation}
+
+若 \code{block\_table[b,2]=9}，就访问物理页 9 的第 5 个 token。
+
+\begin{center}
+\begin{tikzpicture}[>=Latex,node distance=10mm]
+  \foreach \i in {0,...,4} {
+    \node[data,minimum width=15mm] (l\i) at (1.8*\i,0) {L\i};
+  }
+  \foreach \i in {0,...,5} {
+    \node[storage,minimum width=14mm] (p\i) at (1.55*\i,-2.2) {P\i};
+  }
+  \draw[flow,accent] (l0) -- (p3);
+  \draw[flow,accent] (l1) -- (p0);
+  \draw[flow,accent] (l2) -- (p5);
+  \draw[flow,accent] (l3) -- (p1);
+  \draw[flow,accent] (l4) -- (p4);
+  \node[left=5mm of l0] {Logical};
+  \node[left=5mm of p0] {Physical};
+\end{tikzpicture}
+\captionof{figure}{逻辑 page 顺序与物理 page 编号独立。}
+\end{center}
+
+\section{本项目实际分配了什么}
+
+给 batch $B$、最大长度 $S_{max}$：
+
+\begin{align}
+N_{page/request}&=\left\lceil\frac{S_{max}}{P}\right\rceil,\\
+N_{page,total}&=B\cdot N_{page/request}.
+\end{align}
+
+BF16 元素 2 bytes，16-byte vector width 为
+
+\begin{equation}
+x=16/2=8.
+\end{equation}
+
+完整 key storage shape：
+
+\begin{equation}
+[L,N_{page,total},H_{kv},D/x,P,x].
+\end{equation}
+
+完整 value storage shape：
+
+\begin{equation}
+[L,N_{page,total},H_{kv},D,P].
+\end{equation}
+
+\code{cache.layer(ell)} 只返回第 $\ell$ 层的 view，不复制存储。
+
+\section{为什么 K 与 V layout 不一样}
+
+K 用于 query-key 点积。vLLM-compatible key layout 把 8 个 BF16（16 bytes）组成最内层 vector，便于
+按 dimension 小向量访问：
+
+\begin{equation}
+K[q,j,r/x,o,r\bmod x].
+\end{equation}
+
+V 用于在 token 维按 softmax 权重累加每个 output dimension。value layout 把 page/token 放在最后：
+
+\begin{equation}
+V[q,j,r,o].
+\end{equation}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.82]
+  \node[font=\bfseries] at (2.2,1.0) {K vector-packed};
+  \foreach \r in {0,...,3} {
+    \foreach \o in {0,...,5} {
+      \draw[fill=accentblue!12] (0.55*\o, -0.55*\r) rectangle
+        (0.55*\o+0.5,-0.55*\r+0.5);
+    }
+    \node[left] at (0,-0.55*\r+0.25) {$r_g=\r$};
+  }
+  \node[below] at (1.65,-2.15) {page tokens $o$; each cell contains $x=8$ dims};
+  \begin{scope}[xshift=8cm]
+    \node[font=\bfseries] at (2.2,1.0) {V dimension-major};
+    \foreach \r in {0,...,3} {
+      \foreach \o in {0,...,5} {
+        \draw[fill=accent!12] (0.55*\o, -0.55*\r) rectangle
+          (0.55*\o+0.5,-0.55*\r+0.5);
+      }
+      \node[left] at (0,-0.55*\r+0.25) {$r=\r$};
+    }
+    \node[below] at (1.65,-2.15) {page tokens $o$; each cell is one value};
+  \end{scope}
+\end{tikzpicture}
+\captionof{figure}{K 为 vector-packed，V 为 dimension-major；两者服务不同访问方向。}
+\end{center}
+
+\section{Block table 和 context length 为什么在 GPU}
+
+\code{block\_table} dtype 为 INT32，shape 为
+\shape{[B,pages\_per\_request]}。\code{context\_lens} 也是 INT32，shape 为 \shape{[B]}。
+
+decode position 直接由 GPU tensor \code{context\_lens} 得到。kernel 用它决定：
+
+\begin{itemize}
+  \item 新 K/V 写到哪个逻辑位置；
+  \item attention 读取多少历史 token；
+  \item CUDA Graph 内 token history 写到哪个位置。
+\end{itemize}
+
+若每步先把 context length 拿回 CPU，再把新 position 传回 GPU，会产生同步并破坏 graph replay。
+
+\section{Reset 为什么不清空大块存储}
+
+新请求开始时只执行
+
+\begin{equation}
+\code{context\_lens.zero\_()}.
+\end{equation}
+
+旧 K/V bytes 仍在显存，但所有 attention kernel 只读取
+$0\le p<\code{context\_lens[b]}$。逻辑长度为 0 时，旧内容不可见。因此无需把最多数百 MiB cache
+写零。
+
+\begin{warningbox}
+“不清零”依赖所有 reader 严格服从 context length。任何忽略长度、错误 partition 边界或错误 block
+table 的 kernel 都可能读到陈旧数据。单元测试必须覆盖 reset 和 page 边界。
+\end{warningbox}
+
+\section{Page size 的取舍}
+
+更小的 $P$：最后一页内部浪费少、分配灵活，但 block table 更长，地址翻译和跨 page 次数增加。
+更大的 $P$：table 更短、连续 token 更多，但请求结束时最后一页平均浪费可能增加。
+
+本项目固定 $P=16$，与 production vLLM cache layout 对齐。它不是从当前 batch-one 静态 allocator
+自动调优出的全局最优值。
+
+\section{当前实现与完整 vLLM allocator 的差距}
+
+本项目为每个 batch row 预先分配连续的一组物理 page，并用顺序 block table 初始化。它已经让 kernel
+通过 block table 访问、兼容非连续映射，但尚未实现：
+
+\begin{itemize}
+  \item 多请求动态 page free list；
+  \item 请求结束后 page 回收；
+  \item continuous batching 与抢占；
+  \item prefix cache 跨请求共享；
+  \item copy-on-write beam sharing。
+\end{itemize}
+
+因此这是“vLLM-style paged layout 和地址路径”，不是完整 serving memory manager。文档和简历都应
+保持这个边界。
+
+\section{显存池在哪里}
+
+模型权重、完整 KV storage、RoPE 表、graph static inputs 都在初始化阶段一次性分配。热 decode 路径
+复用这些 tensor。PyTorch CUDA caching allocator 复用已释放 block；CUDA Graph capture 还要求地址
+稳定并使用 graph 私有池。
+
+native 长 attention 在 eager wrapper 中用 \code{at::empty} 创建 partition scratch；graph capture 时
+这些 allocation 被捕获并在 graph pool 中稳定复用，replay 不执行常规 \code{cudaMalloc}。项目没有
+再叠加一个重复的自定义 malloc/free 管理器。
+
+\begin{codepath}
+分配与 reset 位于 \code{qwen\_cuda\_runtime/runtime/cache.py}。cache 写地址位于
+\code{csrc/rope\_cache.cu}，cache 读地址位于 \code{csrc/paged\_attention.cu}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能把位置 37、page size 16 翻译为逻辑页 2、页内 offset 5；解释 K/V layout 为何不同；并能
+区分“paged kernel interface”与“完整动态 serving allocator”。
+\end{checkpoint}

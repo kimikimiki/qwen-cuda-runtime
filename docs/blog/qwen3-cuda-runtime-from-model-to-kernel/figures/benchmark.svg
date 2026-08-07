@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 650" role="img" aria-labelledby="title desc">
+  <title id="title">End-to-end benchmark and ratio definitions</title>
+  <desc id="desc">Grouped bars compare project BF16, project W8A16 and vLLM BF16 across four prompt lengths; a lower table separates three ratios.</desc>
+  <style>.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.axis{stroke:#30434d;stroke-width:2}.grid{stroke:#b8c0c3;stroke-width:1}.bf{fill:#6f9da8}.w8{fill:#d8795d}.vl{fill:#aaa9a7}</style>
+  <rect width="1000" height="650" fill="#f7f4ed"/>
+  <text x="45" y="42" style="font:700 25px sans-serif;fill:#172831">Complete-request output throughput, output=128</text>
+  <line class="axis" x1="90" y1="80" x2="90" y2="390"/><line class="axis" x1="90" y1="390" x2="950" y2="390"/>
+  <line class="grid" x1="90" y1="312" x2="950" y2="312"/><line class="grid" x1="90" y1="235" x2="950" y2="235"/><line class="grid" x1="90" y1="157" x2="950" y2="157"/><line class="grid" x1="90" y1="80" x2="950" y2="80"/>
+  <text class="s" x="78" y="395" text-anchor="end">0</text><text class="s" x="78" y="317" text-anchor="end">55</text><text class="s" x="78" y="240" text-anchor="end">110</text><text class="s" x="78" y="162" text-anchor="end">165</text><text class="s" x="78" y="85" text-anchor="end">220</text>
+  <g><rect class="bf" x="150" y="120" width="34" height="270"/><rect class="w8" x="188" y="92" width="34" height="298"/><rect class="vl" x="226" y="164" width="34" height="226"/></g>
+  <g><rect class="bf" x="350" y="165" width="34" height="225"/><rect class="w8" x="388" y="146" width="34" height="244"/><rect class="vl" x="426" y="188" width="34" height="202"/></g>
+  <g><rect class="bf" x="550" y="254" width="34" height="136"/><rect class="w8" x="588" y="248" width="34" height="142"/><rect class="vl" x="626" y="247" width="34" height="143"/></g>
+  <g><rect class="bf" x="750" y="307" width="34" height="83"/><rect class="w8" x="788" y="305" width="34" height="85"/><rect class="vl" x="826" y="297" width="34" height="93"/></g>
+  <text class="s" x="205" y="414" text-anchor="middle">128</text><text class="s" x="405" y="414" text-anchor="middle">1024</text><text class="s" x="605" y="414" text-anchor="middle">4096</text><text class="s" x="805" y="414" text-anchor="middle">8192</text>
+  <rect class="bf" x="125" y="445" width="22" height="16"/><text class="s" x="155" y="458">project BF16</text><rect class="w8" x="345" y="445" width="22" height="16"/><text class="s" x="375" y="458">LM-head W8A16</text><rect class="vl" x="610" y="445" width="22" height="16"/><text class="s" x="640" y="458">vLLM BF16</text>
+  <text class="t" x="90" y="510">Ratios must name both numerator and denominator</text>
+  <rect x="90" y="530" width="860" height="85" rx="8" fill="#fff" stroke="#30434d"/>
+  <text class="s" x="120" y="558">Prompt             128      1024      4096      8192</text>
+  <text class="s" x="120" y="580">W8 / project BF16  1.104x   1.083x    1.045x    1.026x   &lt;- actual W8 increment</text>
+  <text class="s" x="120" y="602">W8 / vLLM BF16     1.317x   1.206x    0.992x    0.917x   &lt;- external comparison</text>
+</svg>

@@ -1,0 +1,214 @@
+\chapter{Attention 的核心：稳定 Softmax 与在线合并}
+\label{chap:online-softmax}
+
+\section{朴素 Softmax 为什么数值不稳定}
+
+给定 scores $s_0,\ldots,s_{n-1}$，softmax 为
+
+\begin{equation}
+p_i=\frac{e^{s_i}}{\sum_{k=0}^{n-1}e^{s_k}}.
+\end{equation}
+
+如果 $s_i$ 很大，$e^{s_i}$ 可能上溢；很小时可能下溢。利用分子分母同除 $e^m$，其中
+$m=\max_i s_i$：
+
+\begin{equation}
+p_i=\frac{e^{s_i-m}}{\sum_k e^{s_k-m}}.
+\label{eq:stable-softmax}
+\end{equation}
+
+最大指数变为 $e^0=1$，其余不超过 1，这就是 stable softmax。
+
+\section{朴素 attention 的中间数据}
+
+对一个 query head，先把所有 score 写到 global memory，再执行 max reduction、subtract、exp、sum
+reduction、divide，最后读 probabilities 和 V。OneFlow 对 naive Softmax 的分析指出，多 kernel
+分解会反复访问输入，理论有效带宽上限被额外往返压低\cite{oneflowsoftmax}。
+
+decode 最终只需要一个 $D$ 维输出，没有必要保存 $S$ 个 logits/probabilities。可以边读取 K/V、边维护
+stable softmax 状态，这就是 online softmax。
+
+\section{在线状态的定义}
+
+处理完前 $n$ 个 score $s_0,\ldots,s_{n-1}$ 后，维护三个状态：
+
+\begin{align}
+m_n&=\max_{0\le i<n}s_i,\\
+\ell_n&=\sum_{i=0}^{n-1}e^{s_i-m_n},\\
+\tensor{o}_n&=\sum_{i=0}^{n-1}e^{s_i-m_n}\tensor{v}_i.
+\end{align}
+
+$m_n$ 是当前最大 score；$\ell_n$ 是以当前最大值为基准的 softmax 分母；
+$\tensor{o}_n\in\R^D$ 是尚未除分母的 value 加权和。最终输出为
+
+\begin{equation}
+\tensor{y}=\frac{\tensor{o}_n}{\ell_n}.
+\end{equation}
+
+初始状态：
+
+\begin{equation}
+m_0=-\infty,\qquad\ell_0=0,\qquad\tensor{o}_0=\tensor{0}.
+\end{equation}
+
+\section{加入一个新 token 的完整推导}
+
+新 score 是 $s_n$，新 value 是 $\tensor{v}_n$。新最大值：
+
+\begin{equation}
+m_{n+1}=\max(m_n,s_n).
+\end{equation}
+
+旧分母以 $m_n$ 为基准，现在要改成以 $m_{n+1}$ 为基准：
+
+\begin{align}
+\sum_{i=0}^{n-1}e^{s_i-m_{n+1}}
+&=\sum_{i=0}^{n-1}e^{s_i-m_n}e^{m_n-m_{n+1}}\\
+&=\ell_n e^{m_n-m_{n+1}}.
+\end{align}
+
+再加新元素：
+
+\begin{equation}
+\ell_{n+1}
+=\ell_n e^{m_n-m_{n+1}}+e^{s_n-m_{n+1}}.
+\label{eq:online-l}
+\end{equation}
+
+同理，旧 output numerator 重标定：
+
+\begin{equation}
+\tensor{o}_{n+1}
+=\tensor{o}_n e^{m_n-m_{n+1}}
++\tensor{v}_n e^{s_n-m_{n+1}}.
+\label{eq:online-o}
+\end{equation}
+
+定义
+
+\begin{align}
+\alpha&=e^{m_n-m_{n+1}},\\
+\beta&=e^{s_n-m_{n+1}},
+\end{align}
+
+更新就是
+
+\begin{align}
+\ell&\leftarrow\alpha\ell+\beta,\\
+\tensor{o}&\leftarrow\alpha\tensor{o}+\beta\tensor{v},\\
+m&\leftarrow m_{new}.
+\end{align}
+
+\begin{intuitionbox}
+如果新 score 没超过旧最大值，$m$ 不变，$\alpha=1$，旧状态无需缩放；如果新 score 更大，旧权重都
+乘一个小于 1 的因子，把参考零点移动到新最大值。任何时刻指数的最大输入仍是 0。
+\end{intuitionbox}
+
+\section{对应 CUDA 循环}
+
+\begin{lstlisting}[language=C++,caption={一个 query 的 online softmax 核心}]
+const float score = dot_qk * scale;
+const float next_max = fmaxf(running_max, score);
+const float old_factor = __expf(running_max - next_max); // alpha
+const float new_factor = __expf(score - next_max);      // beta
+
+for (int item = 0; item < values_per_lane; ++item) {
+  accumulator[item] = accumulator[item] * old_factor
+                    + value[item] * new_factor;
+}
+running_sum = running_sum * old_factor + new_factor;
+running_max = next_max;
+\end{lstlisting}
+
+Q/K/V 从 BF16 读入，dot product、$m$、$\ell$、$\tensor{o}$ 都是 FP32。使用 \code{\_\_expf}
+是 \code{--use\_fast\_math} 下的快速近似，因此与框架参考实现不保证逐 bit 一致。
+
+\section{为什么可以分区并行}
+
+长 context 若只由一个 CTA 顺序扫描，CTA 数只有 $BH_{kv}$，GPU 并行度不足。把 token 分成多个
+partition，每个 partition 独立得到
+
+\begin{equation}
+(m_p,\ell_p,\tensor{o}_p).
+\end{equation}
+
+这些状态可以稳定合并。设全局最大值
+
+\begin{equation}
+M=\max_p m_p.
+\end{equation}
+
+partition $p$ 的分母从基准 $m_p$ 转到 $M$，乘
+$e^{m_p-M}$。所以全局分母：
+
+\begin{equation}
+L=\sum_p\ell_p e^{m_p-M}.
+\label{eq:partition-l}
+\end{equation}
+
+全局 numerator：
+
+\begin{equation}
+\tensor{O}=\sum_p\tensor{o}_p e^{m_p-M}.
+\label{eq:partition-o}
+\end{equation}
+
+最终
+
+\begin{equation}
+\tensor{y}=\tensor{O}/L.
+\end{equation}
+
+这不是近似；在实数算术中与一次性 stable softmax 等价。浮点误差只来自 reduction/近似 exp 顺序。
+
+\begin{center}
+\begin{tikzpicture}[node distance=7mm and 8mm]
+  \node[data] (p0) {Partition 0\\$(m_0,\ell_0,o_0)$};
+  \node[data,below=of p0] (p1) {Partition 1\\$(m_1,\ell_1,o_1)$};
+  \node[data,below=of p1] (p2) {Partition 2\\$(m_2,\ell_2,o_2)$};
+  \node[compute,right=18mm of p1,minimum width=47mm] (merge)
+    {$M=\max m_p$\\$L=\sum\ell_pe^{m_p-M}$\\$O=\sum o_pe^{m_p-M}$};
+  \node[data,right=of merge] (out) {$y=O/L$};
+  \draw[flow] (p0) -- (merge);
+  \draw[flow] (p1) -- (merge);
+  \draw[flow] (p2) -- (merge);
+  \draw[flow] (merge) -- (out);
+\end{tikzpicture}
+\captionof{figure}{Online softmax 状态可组合，因此 split-KV 可以两阶段并行。}
+\end{center}
+
+\section{内存复杂度}
+
+朴素 decode attention 保存 $S$ 个 score/probability，额外存储 $O(S)$。online softmax 对每个执行单元
+只保存 $m$、$\ell$ 和 $D$ 维 accumulator，寄存器/共享状态为 $O(D)$，与 context 长度无关。
+
+split-KV 会写 partition scratch：每个 query head、每个 partition 保存 $D+2$ 个 FP32 值。若 partition
+数为 $N_p=\lceil S/64\rceil$，scratch 约为
+
+\begin{equation}
+BH_qN_p(D+2)\times4\ \text{bytes}.
+\end{equation}
+
+它远小于 $BH_qS$ score 再乘多个中间 pass，但不是零开销，因此短 context 不应强行 split。
+
+\section{GQA 复用发生在哪一步}
+
+两个 query head 有不同 $\tensor{q}$，所以 score、$m$、$\ell$、$\tensor{o}$ 都独立；但它们访问同一
+$\tensor{k},\tensor{v}$。kernel 可以先把一个 KV head 的 K/V 当前 token 读到 register，再对 $G=2$
+组 query 分别执行上述递推。复用的是 K/V load，不是 softmax 状态。
+
+\begin{warningbox}
+online softmax 解决“不保存完整 logits”和“稳定流式更新”；PagedAttention 解决“历史 K/V 物理不连续”。
+两者经常在同一个 kernel 中出现，但解决的是不同问题。
+\end{warningbox}
+
+\begin{codepath}
+短路径与 partition kernel 都在 \code{csrc/paged\_attention.cu} 中实现式~\eqref{eq:online-l} 和
+式~\eqref{eq:online-o}；\code{reduce\_partitions\_kernel} 实现
+式~\eqref{eq:partition-l} 和式~\eqref{eq:partition-o}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能从 stable softmax 逐步推导 online recurrence，解释三个状态的含义，并证明 partition 合并时
+为什么要乘 $e^{m_p-M}$。
+\end{checkpoint}

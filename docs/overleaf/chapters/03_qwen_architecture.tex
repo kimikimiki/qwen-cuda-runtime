@@ -1,0 +1,209 @@
+\chapter{Qwen3-0.6B 的完整架构}
+\label{chap:qwen-architecture}
+
+\section{先区分模型、tokenizer 与运行时}
+
+Qwen3 模型只接受整数 token ID，不直接接受中文字符。tokenizer 负责文字和 token ID 之间的转换；
+模型负责从已有 token 计算下一个 token 的 logits；运行时负责重复调用模型、维护 KV Cache 和停止条件。
+
+\begin{equation}
+\text{文字}
+\xrightarrow{\text{tokenizer}}
+\text{token IDs}
+\xrightarrow{\text{Qwen3}}
+\text{logits}
+\xrightarrow{\text{argmax/sampling}}
+\text{next token ID}.
+\end{equation}
+
+本文 benchmark 使用 greedy decoding，即选择 logit 最大的 token，不进行随机采样：
+
+\begin{equation}
+t_{next}=\arg\max_{0\le v<V} z_v,
+\end{equation}
+
+其中 $z_v$ 是词表中第 $v$ 个 token 的 logit，$V=151936$ 是词表大小。
+
+\section{真实配置，而不是凭 hidden size 猜 shape}
+
+Qwen3-0.6B 的本地 \code{config.json} 给出：
+
+\begin{center}
+\begin{tabular}{lrrl}
+\toprule
+配置字段 & 符号 & 数值 & 作用 \\
+\midrule
+\code{vocab\_size} & $V$ & 151936 & embedding/LM-head 行数 \\
+\code{hidden\_size} & $d$ & 1024 & 主干 hidden state 宽度 \\
+\code{intermediate\_size} & $d_{ff}$ & 3072 & SwiGLU 中间宽度 \\
+\code{num\_hidden\_layers} & $L$ & 28 & decoder layer 数 \\
+\code{num\_attention\_heads} & $H_q$ & 16 & query head 数 \\
+\code{num\_key\_value\_heads} & $H_{kv}$ & 8 & key/value head 数 \\
+\code{head\_dim} & $D$ & 128 & 每个 head 宽度 \\
+\code{max\_position\_embeddings} & & 40960 & RoPE 表最大位置 \\
+\code{rope\_theta} & $\theta$ & $10^6$ & RoPE 频率基数 \\
+\code{rms\_norm\_eps} & $\epsilon$ & $10^{-6}$ & RMSNorm 稳定项 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{warningbox}
+不能用 $D=d/H_q=1024/16=64$ 猜 head dimension。Qwen3 配置显式指定 $D=128$，所以 query
+projection 的输出宽度是 $H_qD=2048$，可以大于 hidden size。代码优先读取 \code{head\_dim}，只有
+旧配置缺少该字段时才回退到 $d/H_q$。
+\end{warningbox}
+
+\section{宏观结构}
+
+Qwen3-0.6B 是 decoder-only Transformer\cite{qwen3,transformer}。其推理路径是：
+
+\begin{center}
+\begin{tikzpicture}[node distance=7mm]
+  \node[data,minimum width=52mm] (ids) {Token IDs $[B,S]$};
+  \node[compute,below=of ids,minimum width=52mm] (emb) {Embedding lookup\\$[B,S,1024]$};
+  \node[compute,below=of emb,minimum width=52mm,minimum height=13mm] (layers) {Decoder layer $0$\\$\vdots$\\Decoder layer $27$};
+  \node[compute,below=of layers,minimum width=52mm] (norm) {Final RMSNorm};
+  \node[compute,below=of norm,minimum width=52mm] (head) {Tied LM head\\$[B,S,151936]$};
+  \node[data,below=of head,minimum width=52mm] (logits) {Last-token logits $[B,V]$};
+  \draw[flow] (ids) -- (emb);
+  \draw[flow] (emb) -- (layers);
+  \draw[flow] (layers) -- (norm);
+  \draw[flow] (norm) -- (head);
+  \draw[flow] (head) -- (logits);
+  \node[note,right=14mm of layers] (cache) {每层拥有独立 K/V pages；\\prefill 写入全部 prompt，\\decode 每步追加一个位置。};
+  \draw[flow,<->] (layers.east) -- (cache.west);
+\end{tikzpicture}
+\captionof{figure}{Qwen3-0.6B 从 token ID 到 logits 的完整主干。}
+\end{center}
+
+\section{Embedding：整数下标查表}
+
+embedding 权重为
+
+\begin{equation}
+\tensor{E}\in\R^{V\times d}=\R^{151936\times1024}.
+\end{equation}
+
+对 token ID $t_{b,s}$，embedding 输出就是权重的一行：
+
+\begin{equation}
+X_{b,s,:}=E_{t_{b,s},:}.
+\end{equation}
+
+它不是矩阵乘法，而是 gather。输出
+$\tensor{X}\in\R^{B\times S\times1024}$，之后 28 层都保持主干宽度 1024。
+
+\section{28 个 decoder layer}
+
+每层包含两个子层：attention 和 MLP。两者前面各有 RMSNorm，后面各有 residual addition。用
+$\tensor{X}^{(\ell)}$ 表示第 $\ell$ 层输入，$0\le\ell<L$：
+
+\begin{align}
+\tensor{A}^{(\ell)}
+&=\operatorname{Attention}^{(\ell)}
+\left(\operatorname{RMSNorm}(\tensor{X}^{(\ell)})\right),\\
+\tensor{U}^{(\ell)}
+&=\tensor{X}^{(\ell)}+\tensor{A}^{(\ell)},\\
+\tensor{M}^{(\ell)}
+&=\operatorname{MLP}^{(\ell)}
+\left(\operatorname{RMSNorm}(\tensor{U}^{(\ell)})\right),\\
+\tensor{X}^{(\ell+1)}
+&=\tensor{U}^{(\ell)}+\tensor{M}^{(\ell)}.
+\end{align}
+
+这叫 pre-norm，因为归一化发生在子层之前。项目为了减少 kernel launch，用 residual-carrying 的等价
+实现保存“累计 residual”和“尚未加回的子层输出”，第~\ref{chap:decoder-layer}章会逐行对应。
+
+\section{输出归一化与 tied LM head}
+
+28 层之后先做 final RMSNorm，得到最后 hidden state $\tensor{h}\in\R^{d}$。LM head 计算
+
+\begin{equation}
+\tensor{z}=\tensor{h}\tensor{W}_{lm}^{\mathsf T},
+\qquad
+\tensor{W}_{lm}\in\R^{V\times d}.
+\end{equation}
+
+Qwen3-0.6B 使用 tied weights：$\tensor{W}_{lm}$ 与 embedding 表 $\tensor{E}$ 是同一份 BF16
+权重。这既减少参数，也让输入和输出 token 使用同一表示空间。项目的 W8A16 只创建一个额外 INT8
+LM-head 副本；BF16 embedding 仍然保留，不能把总模型显存误写成“减半”。
+
+\section{参数量逐项计算}
+
+embedding/tied LM head 参数量：
+
+\begin{equation}
+N_{embed}=Vd=151936\times1024=155582464.
+\end{equation}
+
+每层 attention 线性权重：
+
+\begin{align}
+N_Q&=(H_qD)d=2048\times1024=2097152,\\
+N_K&=(H_{kv}D)d=1024\times1024=1048576,\\
+N_V&=1048576,\\
+N_O&=d(H_qD)=1024\times2048=2097152.
+\end{align}
+
+每层 MLP 权重：
+
+\begin{align}
+N_{gate}&=d_{ff}d=3072\times1024=3145728,\\
+N_{up}&=3145728,\\
+N_{down}&=dd_{ff}=1024\times3072=3145728.
+\end{align}
+
+再加 Q/K Norm 的 $2D=256$ 个参数和两个 layer RMSNorm 的 $2d=2048$ 个参数：
+
+\begin{equation}
+N_{layer}=15730944.
+\end{equation}
+
+全模型参数量为
+
+\begin{align}
+N_{total}
+&=N_{embed}+L N_{layer}+d\\
+&=155582464+28\times15730944+1024\\
+&=596049920.
+\end{align}
+
+这就是“0.6B”的来源。若全部按 BF16 存储，仅参数理论字节数为
+
+\begin{equation}
+596049920\times2=1192099840\ \text{bytes}=1136.875\ \text{MiB}.
+\end{equation}
+
+运行时还需要 activation、KV Cache、RoPE 表、CUDA Graph 私有池和库 workspace，因此实际显存大于
+参数理论值。
+
+\section{为什么权重在加载时打包}
+
+checkpoint 中 Q、K、V 是三个矩阵。项目沿输出行拼接：
+
+\begin{equation}
+\tensor{W}_{qkv}=
+\begin{bmatrix}
+\tensor{W}_Q\\
+\tensor{W}_K\\
+\tensor{W}_V
+\end{bmatrix}
+\in\R^{4096\times1024}.
+\end{equation}
+
+一次 \code{F.linear} 产生 \shape{[B,S,4096]}，再按 $[2048,1024,1024]$ 切成 Q/K/V。同理，
+gate/up 打包为 $\tensor{W}_{gu}\in\R^{6144\times1024}$。这把每层 7 次线性投影减少到 4 次：
+QKV、O、gate-up、down。
+
+打包不改变数学，只减少框架调度和重复读取输入 activation。代价是加载阶段需要显式保证拼接顺序，
+并且 packed tensor 不能直接按原 checkpoint 名访问。
+
+\begin{codepath}
+配置验证与派生宽度位于 \code{qwen\_cuda\_runtime/config.py}。模型存储、packed weights 和
+safetensors 名称映射位于 \code{qwen\_cuda\_runtime/model.py} 的 \code{load\_weights}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能从配置算出 Q/K/V 输出宽度、每层参数量和总参数量；能解释 tied embedding/LM head；并知道
+packed QKV 与 packed gate-up 只改变实现，不改变模型公式。
+\end{checkpoint}
