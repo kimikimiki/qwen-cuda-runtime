@@ -1,0 +1,166 @@
+\chapter{构建、阅读源码与可复现实验}
+\label{chap:labs}
+
+\section{环境与构建}
+
+当前最低验证环境是 Python 3.10、PyTorch 2.11.0+cu130、CUDA runtime 13.0、nvcc 13.2、SM86。
+在仓库根目录：
+
+\begin{lstlisting}[language=bash,caption={PyTorch extension 构建}]
+MAX_JOBS=1 /home/linux/AI_infra/.ai_infra/bin/python \
+  setup.py build_ext --inplace
+\end{lstlisting}
+
+单 job 控制包含 PyTorch/CUDA 头文件时的主机内存峰值。CMake 独立构建：
+
+\begin{lstlisting}[language=bash,caption={CMake 构建}]
+cmake -S . -B build/cmake \
+  -DPython_EXECUTABLE=/home/linux/AI_infra/.ai_infra/bin/python \
+  -DCMAKE_CUDA_COMPILER=/path/to/nvcc
+cmake --build build/cmake -j1
+\end{lstlisting}
+
+\section{第一次阅读：只追 shape}
+
+按以下顺序，不要一开始钻进最长 kernel：
+
+\begin{enumerate}
+  \item \code{config.py}：写下 $d,d_{ff},H_q,H_{kv},D,V,L$；
+  \item \code{model.py::load\_weights}：画出 packed QKV/gate-up；
+  \item \code{model.py::\_forward\_hidden}：维护 hidden/residual 两列；
+  \item \code{prefill/decode}：标出 positions 和 context length 变化；
+  \item \code{runtime/cache.py}：为一个位置手算 page 地址；
+  \item \code{ops.py/registration.cpp}：沿 schema 找到 wrapper；
+  \item 最后进入对应 \code{.cu}，先看 thread mapping，再看循环。
+\end{enumerate}
+
+\section{实验 1：验证参数量}
+
+写一个 Python 脚本读取 \code{config.json}，按第~\ref{chap:qwen-architecture}章公式计算参数。验收：
+
+\begin{equation}
+N_{total}=596049920.
+\end{equation}
+
+再遍历 safetensors key 求实际元素数，确认 tied LM head 没有重复计数。若不同，先检查 checkpoint 是否
+真的使用 tied embeddings。
+
+\section{实验 2：手算一个 Cache Offset}
+
+设 BF16、$P=16,x=8,H_{kv}=8,D=128$，physical page $q=3$、KV head $j=2$、dimension $r=69$、
+page offset $o=5$。代入式~\eqref{eq:k-cache-offset}，再用 Python flatten index 验证同一元素。
+
+这个实验的目标不是记住公式，而是学会从 layout 的最外维到最内维逐层乘 stride。
+
+\section{实验 3：单算子测试}
+
+\begin{lstlisting}[language=bash,caption={运行全部 CUDA operator tests}]
+PYTHONPATH=. /home/linux/AI_infra/.ai_infra/bin/python \
+  -m pytest tests -q
+\end{lstlisting}
+
+若失败：
+
+\begin{enumerate}
+  \item 先查看是 shape/device 检查还是数值 assert；
+  \item 设置 \code{CUDA\_LAUNCH\_BLOCKING=1} 定位异步错误；
+  \item 缩小到一个 test；
+  \item 打印最大误差位置，反推出 batch/token/head/dim；
+  \item 检查 page 边界和 stride，不要先放大容差。
+\end{enumerate}
+
+\section{实验 4：整模型与量化质量}
+
+\begin{lstlisting}[language=bash,caption={整模型与 LM-head W8A16 验证}]
+python -m tests.validate_model \
+  --model /path/to/Qwen3-0.6B --backend native --decode-steps 8
+
+python -m tests.validate_quantization \
+  --model /path/to/Qwen3-0.6B \
+  --weight-quantization lm_head_int8 --decode-steps 32
+\end{lstlisting}
+
+不要因为生成文本“看着对”就跳过这两步。修改 reduction、fast math、cache layout、scale group 后都应
+重新运行。
+
+\section{实验 5：同口径 Benchmark}
+
+先确认没有其他 compute process。脚本会自动检查并失败：
+
+\begin{lstlisting}[language=bash,caption={本项目和 vLLM 完整请求基准}]
+python -m benchmark.benchmark_custom \
+  --model /path/to/Qwen3-0.6B \
+  --backend production \
+  --weight-quantization lm_head_int8 \
+  --input-lengths 128 1024 4096 8192 \
+  --output-length 128 --repeats 5
+
+python -m benchmark.benchmark_vllm \
+  --model /path/to/Qwen3-0.6B \
+  --input-lengths 128 1024 4096 8192 \
+  --output-length 128 --repeats 5
+\end{lstlisting}
+
+比较前检查：model、dtype、batch、token IDs、最大长度、输出长度、EOS、warmup、重复次数和统计量。
+
+\section{实验 6：用 Profiler 回答机制问题}
+
+wall time 只能告诉你“变快/变慢”，不能解释原因。建议用 Nsight Systems 看：
+
+\begin{itemize}
+  \item launch 数是否减少；
+  \item graph replay 是否替代逐 kernel host launch；
+  \item prefill/decode 时间占比；
+  \item 是否出现意外 memcpy 或同步。
+\end{itemize}
+
+再用 Nsight Compute 对单 kernel 看：
+
+\begin{itemize}
+  \item DRAM/L2 throughput 与 transaction；
+  \item achieved occupancy；
+  \item registers/thread 和 shared memory/CTA；
+  \item branch efficiency；
+  \item eligible/active warps；
+  \item Tensor Core 或 FP32 pipeline 利用率。
+\end{itemize}
+
+每次只提出一个可证伪问题，例如“8K long attention 是否受 DRAM bandwidth 限制”，再选择指标。
+
+\section{进一步项目方向}
+
+按当前证据，优先级是：
+
+\begin{enumerate}
+  \item 4K/8K prefill backend 和 FlashAttention/CUTLASS shape dispatch；
+  \item native long attention 的 partition、vector load 和 register 优化；
+  \item batch $>1$ 的 length bucket、graph pool 和 request scheduler；
+  \item 动态 page allocator、prefix sharing 和回收；
+  \item 在独立质量校准后研究 KV INT8/FP8，而不是直接假设无损；
+  \item 为其他 SM 架构建立编译和 benchmark matrix。
+\end{enumerate}
+
+\section{最终阅读检查表}
+
+完成本书后，你应该能回答：
+
+\begin{enumerate}
+  \item Qwen3-0.6B 为什么 Q width 是 2048，K/V 是 1024？
+  \item 一层从 input RMSNorm 到第二条 residual 的每个 shape 是什么？
+  \item RoPE 的二维旋转如何变成 \code{item \^ 2}？
+  \item 逻辑 token 如何经 block table 找到 packed K/V 地址？
+  \item online softmax 的 $m,\ell,o$ 为什么可以流式和分区合并？
+  \item short attention 为何按 KV head 组织 CTA，long path 为何 split-KV？
+  \item prefill 为什么适合 Tensor Core，decode GEMV 为什么受 weight bytes 限制？
+  \item W8A16 的 128-value group scale 如何进入点积？
+  \item CUDA Graph 中哪些地址固定、哪些内容变化？
+  \item BF16/vLLM、W8/BF16、W8/vLLM 三个 ratio 各回答什么问题？
+\end{enumerate}
+
+如果其中一题回答不清，回到对应章节沿“公式 → shape → 地址 → thread mapping → 验证”重新走一遍，
+不要直接背结论。
+
+\begin{checkpoint}
+你已经拥有从模型数学到 CUDA 性能证据的完整路径。下一步不是添加更多术语，而是选择一个瓶颈，先
+写上界和验收标准，再修改最小范围的代码并用 profiler/测试证伪。
+\end{checkpoint}

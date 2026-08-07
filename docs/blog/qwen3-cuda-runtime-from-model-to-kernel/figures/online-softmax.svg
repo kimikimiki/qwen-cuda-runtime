@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" role="img" aria-labelledby="title desc">
+  <title id="title">Online softmax update and partition merge</title>
+  <desc id="desc">Scores update a running maximum, denominator and weighted value; partition states are rescaled to a global maximum and merged.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;marker-end:url(#a)}.b{rx:10;stroke:#30434d;stroke-width:1.8}</style></defs>
+  <rect width="1000" height="560" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Online softmax keeps O(D) state, not O(T) scores</text>
+  <rect class="b" x="55" y="90" width="190" height="80" fill="#dcecef"/><text class="t" x="150" y="120" text-anchor="middle">Old state</text><text class="s" x="150" y="148" text-anchor="middle">(m, l, o)</text>
+  <rect class="b" x="55" y="205" width="190" height="80" fill="#f3dfd6"/><text class="t" x="150" y="235" text-anchor="middle">New token</text><text class="s" x="150" y="263" text-anchor="middle">(score s, value v)</text>
+  <path class="a" d="M245 130H345"/><path class="a" d="M245 245H305V150H345"/>
+  <rect class="b" x="350" y="90" width="285" height="195" fill="#e8ecd2"/>
+  <text class="t" x="492" y="120" text-anchor="middle">Rescale to next maximum</text>
+  <text class="s" x="492" y="153" text-anchor="middle">m' = max(m,s)</text>
+  <text class="s" x="492" y="182" text-anchor="middle">alpha = exp(m-m')</text>
+  <text class="s" x="492" y="211" text-anchor="middle">beta = exp(s-m')</text>
+  <text class="s" x="492" y="240" text-anchor="middle">l' = alpha*l + beta</text>
+  <text class="s" x="492" y="269" text-anchor="middle">o' = alpha*o + beta*v</text>
+  <path class="a" d="M635 187H745"/>
+  <rect class="b" x="750" y="130" width="195" height="110" fill="#e4e2ee"/><text class="t" x="847" y="165" text-anchor="middle">Final output</text><text class="s" x="847" y="196" text-anchor="middle">attention = o/l</text>
+  <text class="t" x="55" y="350">Long context partition merge</text>
+  <g fill="#dcecef" stroke="#30434d"><rect x="70" y="385" width="190" height="65" rx="8"/><rect x="285" y="385" width="190" height="65" rx="8"/><rect x="500" y="385" width="190" height="65" rx="8"/></g>
+  <text class="s" x="165" y="422" text-anchor="middle">(m0,l0,o0)</text><text class="s" x="380" y="422" text-anchor="middle">(m1,l1,o1)</text><text class="s" x="595" y="422" text-anchor="middle">(m2,l2,o2)</text>
+  <path class="a" d="M165 450V500H750"/><path class="a" d="M380 450V500H750"/><path class="a" d="M595 450V500H750"/>
+  <rect class="b" x="755" y="465" width="190" height="70" fill="#f3dfd6"/><text class="s" x="850" y="493" text-anchor="middle">M=max(mp)</text><text class="s" x="850" y="517" text-anchor="middle">rescale and sum</text>
+</svg>

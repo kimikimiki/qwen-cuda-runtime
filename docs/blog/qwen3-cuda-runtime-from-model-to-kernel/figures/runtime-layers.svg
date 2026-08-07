@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620" role="img" aria-labelledby="title desc">
+  <title id="title">Runtime software layers</title>
+  <desc id="desc">The public API depends on model and runtime, then registered operations, bindings, CUDA kernels and tests.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.b{rx:12;stroke:#30434d;stroke-width:2}.t{font:600 19px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;marker-end:url(#a)}</style></defs>
+  <rect width="1000" height="620" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Single-direction dependencies keep CUDA replaceable</text>
+  <rect class="b" x="300" y="75" width="400" height="65" fill="#dcecef"/><text class="t" x="500" y="102" text-anchor="middle">Public API and benchmark</text><text class="s" x="500" y="126" text-anchor="middle">generate(), benchmark_end_to_end.py</text>
+  <path class="a" d="M500 140V175"/>
+  <rect class="b" x="80" y="180" width="370" height="75" fill="#f3dfd6"/><text class="t" x="265" y="210" text-anchor="middle">Model</text><text class="s" x="265" y="235" text-anchor="middle">Qwen math and packed weights</text>
+  <rect class="b" x="550" y="180" width="370" height="75" fill="#e8ecd2"/><text class="t" x="735" y="210" text-anchor="middle">Runtime</text><text class="s" x="735" y="235" text-anchor="middle">KV pages, graph, generation state</text>
+  <path class="a" d="M265 255V300H500"/><path class="a" d="M735 255V300H500"/>
+  <rect class="b" x="300" y="305" width="400" height="70" fill="#e4e2ee"/><text class="t" x="500" y="333" text-anchor="middle">torch.library registered ops</text><text class="s" x="500" y="358" text-anchor="middle">schema + fake + Python wrapper</text>
+  <path class="a" d="M500 375V410"/>
+  <rect class="b" x="300" y="415" width="400" height="70" fill="#f3dfd6"/><text class="t" x="500" y="443" text-anchor="middle">C++ host bindings</text><text class="s" x="500" y="468" text-anchor="middle">validation + current CUDA stream</text>
+  <path class="a" d="M500 485V520"/>
+  <rect class="b" x="300" y="525" width="400" height="70" fill="#dcecef"/><text class="t" x="500" y="553" text-anchor="middle">CUDA kernels</text><text class="s" x="500" y="578" text-anchor="middle">fusion + paging + reduction + W8A16</text>
+  <text class="s" x="735" y="448">No model policy here</text><text class="s" x="735" y="558">No Python allocation here</text>
+</svg>

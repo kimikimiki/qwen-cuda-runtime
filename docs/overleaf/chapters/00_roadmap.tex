@@ -1,63 +1,146 @@
-\chapter{先看地图：我们究竟要造什么}
+\chapter{阅读地图、符号和项目边界}
 
-\section{把一句需求拆成六个问题}
+\section{我们最终要解决什么问题}
 
-“实现 Qwen 推理”听起来像一个任务，实际上至少包含六层问题：
+输入一句话以后，Qwen3 并不是一次性“想出”整段答案。它先把文字变成整数 token，再根据已有 token
+预测下一个 token 的概率，选出一个 token，把它接到输入末尾，然后重复。这个过程可能执行几百次。
+如果每一步都让 Python 发出大量小 kernel、重复计算历史 K/V、重新申请显存，即使模型只有 0.6B
+参数，也会浪费大量时间。
+
+本项目的目标不是重新训练 Qwen，也不是实现一个多用户服务平台，而是回答一个范围明确的问题：
+
+\begin{quote}
+在 RTX 3060 Laptop GPU（SM86）上，如何用纯 PyTorch 描述 Qwen3-0.6B 的模型结构，同时把真正影响
+batch-one 推理延迟的路径替换成可调用、可验证、可 benchmark 的 CUDA 算子？
+\end{quote}
+
+这个问题被拆成六层：
 
 \begin{enumerate}
-  \item \textbf{数学层：}Qwen3 的一层到底算什么？
-  \item \textbf{权重层：}如何从 safetensors 找到每一个矩阵，并保证拼接顺序正确？
-  \item \textbf{算子层：}哪些操作交给 cuBLAS，哪些值得自己写 CUDA？
-  \item \textbf{状态层：}生成到第 $t$ 个 token 时，过去的 K/V 放在哪里？
-  \item \textbf{运行时层：}如何避免 Python 每一步发出几百次 GPU 调用？
-  \item \textbf{验证层：}输出一句看似合理的话，为什么不能证明实现正确？
+  \item \textbf{数学层：}一层 decoder 到底计算哪些公式？
+  \item \textbf{shape 层：}每个 tensor 有多少维，每一维代表什么？
+  \item \textbf{模型层：}28 层、权重加载和残差连接如何组织？
+  \item \textbf{算子层：}哪些操作交给 cuBLAS，哪些操作自己写 CUDA？
+  \item \textbf{运行时层：}KV Cache、CUDA Graph 和生成循环如何管理状态？
+  \item \textbf{证据层：}怎样证明结果正确、量化可接受、性能比较公平？
 \end{enumerate}
-
-本项目严格把这些层分开。上层只能通过稳定接口调用下层，不能让 tokenizer 直接操作 CUDA 指针，
-也不能让一个 kernel 知道聊天模板是什么。
-
-\section{Prefill 与 Decode 是两种工作负载}
-
-假设 prompt 有 $S$ 个 token，模型有 $H$ 个 query heads，每个 head 维度为 $D$。
-
-\begin{itemize}
-  \item \textbf{Prefill：}一次处理 $S$ 个 token。矩阵乘较大，GPU 容易吃满；attention 需要处理
-  $S\times S$ 的因果关系。
-  \item \textbf{Decode：}每次只输入 1 个新 token，却要读取前面所有 K/V。矩阵很“瘦”，kernel
-  启动和显存带宽变得重要。
-\end{itemize}
-
-因此本项目不强迫两者使用同一个 attention kernel。prefill 委托给 PyTorch fused SDPA，decode 使用
-paged attention。这个选择不是代码风格偏好，而是 shape 决定的。
 
 \begin{center}
-\begin{tikzpicture}[node distance=12mm,>=stealth]
-  \tikzstyle{box}=[draw,rounded corners,fill=soft,minimum width=30mm,minimum height=9mm]
-  \node[box] (tokens) {Token IDs};
-  \node[box,right=of tokens] (model) {PyTorch Qwen3};
-  \node[box,right=of model] (ops) {Registered Ops};
-  \node[box,right=of ops] (cuda) {CUDA / cuBLAS};
-  \node[box,below=of model] (cache) {Paged KV Cache};
-  \draw[->] (tokens) -- (model);
-  \draw[->] (model) -- (ops);
-  \draw[->] (ops) -- (cuda);
-  \draw[<->] (model) -- (cache);
+\begin{tikzpicture}[node distance=7mm and 9mm]
+  \node[data,minimum width=27mm] (token) {Token IDs\\$[B,S]$};
+  \node[compute,right=of token,minimum width=29mm] (model) {PyTorch Qwen3\\28 decoder layers};
+  \node[compute,right=of model,minimum width=27mm] (ops) {Registered Ops\\stable schemas};
+  \node[compute,right=of ops,minimum width=25mm] (cuda) {CUDA / cuBLAS\\SM86};
+  \node[storage,below=13mm of model,minimum width=30mm] (weights) {Packed weights};
+  \node[storage,below=13mm of ops,minimum width=30mm] (cache) {Paged KV Cache};
+  \draw[flow] (token) -- (model);
+  \draw[flow] (model) -- (ops);
+  \draw[flow] (ops) -- (cuda);
+  \draw[flow] (weights) -- (model);
+  \draw[flow,<->] (cache) -- (ops);
 \end{tikzpicture}
+\captionof{figure}{项目的依赖方向。上层知道语义，下层只知道 tensor 契约和地址。}
 \end{center}
 
-\section{学习顺序}
+\section{读者需要知道什么}
 
-第一次阅读时，不要从最长的 CUDA 文件开始。推荐顺序如下：
+你只需要知道 C++ 函数、数组、循环，以及 CUDA 中 thread、block、kernel 这些名字。即使你不知道
+Transformer、RoPE、GQA、online softmax 或 Tensor Core，也可以按顺序阅读。文档不会省略公式中间
+步骤，也不会用“显然”“类似可得”跳过关键推导。
+
+语言语法不是重点。代码片段会删掉与当前机制无关的模板和错误检查，但每一行保留的代码都会说明：
+
+\begin{itemize}
+  \item 这行读取或写入什么数据；
+  \item 这个索引如何从数学下标变成线性地址；
+  \item 哪些线程共同完成一个结果；
+  \item 为什么使用 FP32、BF16 或 INT8；
+  \item 更快的原因和付出的资源代价。
+\end{itemize}
+
+\section{全书统一符号}
+
+后续所有章节都使用表~\ref{tab:symbols} 中的符号。一个符号不会在不同章节突然改变含义。
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{20mm}p{43mm}p{78mm}}
+\caption{Qwen3-0.6B 与运行时符号}\label{tab:symbols}\\
+\toprule
+符号 & 本项目取值 & 含义 \\
+\midrule
+\endfirsthead
+\toprule
+符号 & 本项目取值 & 含义 \\
+\midrule
+\endhead
+$B$ & benchmark 中为 1 & batch size，一次并行处理的请求数 \\
+$S$ & 128--8192 & 当前输入序列长度或 prompt token 数 \\
+$T$ & 128 & 要生成的输出 token 数 \\
+$L$ & 28 & decoder layer 数量 \\
+$d$ & 1024 & hidden size，每个 token 的主干向量宽度 \\
+$d_{ff}$ & 3072 & SwiGLU 中间向量宽度 \\
+$H_q$ & 16 & query head 数量 \\
+$H_{kv}$ & 8 & key/value head 数量 \\
+$D$ & 128 & 每个 attention head 的维度 \\
+$G$ & $H_q/H_{kv}=2$ & 每个 KV head 服务的 query head 数 \\
+$V$ & 151936 & vocabulary size，词表中的 token 种类数 \\
+$P$ & 16 & KV Cache 的 page size，每页保存的 token 数 \\
+$p$ & 动态变化 & token 的绝对位置，从 0 开始 \\
+$h$ & $0\le h<H_q$ & query head 下标 \\
+$j$ & $0\le j<H_{kv}$ & KV head 下标 \\
+$i,k$ & 由上下文决定 & 普通元素、归约维或序列位置下标 \\
+$\epsilon$ & $10^{-6}$ & RMSNorm 防止除零的稳定项 \\
+$\theta$ & $10^6$ & RoPE frequency base \\
+$\tensor{X}$ & $\R^{B\times S\times d}$ & 一层的 hidden states \\
+$\tensor{Q},\tensor{K},\tensor{V}$ & 见第~\ref{chap:qwen-architecture}章 & attention 的 query、key、value \\
+\bottomrule
+\end{longtable}
+
+\begin{warningbox}
+$V$ 在公式中既常被用作 value tensor，也可能表示 vocabulary size。本文用粗体 $\tensor{V}$ 表示
+value tensor，用普通斜体 $V$ 表示词表大小。类似地，粗体大写字母表示 tensor 或矩阵，普通斜体
+字母表示一个整数、标量或下标。
+\end{warningbox}
+
+\section{shape 记法与矩阵方向}
+
+写 $\tensor{X}\in\R^{B\times S\times d}$，意思是 $\tensor{X}$ 有三维：请求、token、hidden。
+代码中的 shape 写成 \shape{[B,S,d]}。PyTorch 的线性层使用
+
+\begin{equation}
+\tensor{Y}=\tensor{X}\tensor{W}^{\mathsf T},
+\qquad
+\tensor{W}\in\R^{d_{out}\times d_{in}}.
+\end{equation}
+
+所以权重文件中的第一维是输出宽度，第二维是输入宽度。文档始终保留这个转置，避免把
+\shape{[out,in]} 错写成 \shape{[in,out]}。
+
+\section{结论的证据等级}
+
+文档中的结论分成三类：
 
 \begin{enumerate}
-  \item 阅读 \code{config.py}，把所有 shape 写在纸上。
-  \item 阅读 \code{model.py}，只追踪 tensor shape，暂时忽略 kernel 细节。
-  \item 阅读 \code{runtime/cache.py}，画出逻辑页到物理页的映射。
-  \item 阅读 \code{ops.py} 和 \code{registration.cpp}，理解 Python 与 CUDA 的边界。
-  \item 最后阅读 \code{csrc/*.cu}，每次只验证一个公式。
+  \item \textbf{定义或代数推导：}可以由公式逐步验证，例如 KV Cache 大小。
+  \item \textbf{源码事实：}对应仓库中的具体函数、常量或 shape 检查。
+  \item \textbf{实测结果：}只适用于记录的 GPU、软件版本、输入长度和统计方式。
 \end{enumerate}
 
+“某 kernel 理论上减少一次全局内存往返”属于机制解释；“端到端快 10.4\%”属于特定实验结果。
+两者不能互相替代。
+
+\section{推荐阅读顺序}
+
+第一次阅读按章节顺序。第二次阅读可以按代码调用链：
+
+\begin{equation}
+\code{engine.py}
+\rightarrow\code{model.py}
+\rightarrow\code{ops.py/runtime}
+\rightarrow\code{registration.cpp}
+\rightarrow\code{csrc/*.cu}.
+\end{equation}
+
 \begin{checkpoint}
-你应该能说清：prefill 为什么适合 FlashAttention，decode 为什么需要 KV Cache，以及“模型”和“运行时”
-为什么不能写在一个文件里。
+读完本章，你应该能说出 $S$、$d$、$H_q$、$H_{kv}$、$D$、$G$ 的含义，并知道为什么
+\shape{[out,in]} 权重在公式里要写成 $\tensor{W}^{\mathsf T}$。
 \end{checkpoint}

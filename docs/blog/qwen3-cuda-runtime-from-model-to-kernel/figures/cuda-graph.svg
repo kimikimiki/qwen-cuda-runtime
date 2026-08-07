@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" role="img" aria-labelledby="title desc">
+  <title id="title">CUDA graph generation loop</title>
+  <desc id="desc">Prefill produces the first token, then static token buffers replay short or long decode graphs while updating context and KV cache on GPU.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;fill:none;marker-end:url(#a)}.b{rx:10;stroke:#30434d;stroke-width:1.8}</style></defs>
+  <rect width="1000" height="430" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Static-address decode graph</text>
+  <rect class="b" x="45" y="100" width="190" height="95" fill="#dcecef"/><text class="t" x="140" y="132" text-anchor="middle">Prefill</text><text class="s" x="140" y="158" text-anchor="middle">write prompt KV</text><text class="s" x="140" y="181" text-anchor="middle">produce token 1</text>
+  <path class="a" d="M235 147H320"/>
+  <rect class="b" x="325" y="100" width="190" height="95" fill="#f3dfd6"/><text class="t" x="420" y="132" text-anchor="middle">Static buffers</text><text class="s" x="420" y="158" text-anchor="middle">token, position</text><text class="s" x="420" y="181" text-anchor="middle">context length</text>
+  <path class="a" d="M515 147H600"/>
+  <polygon points="690,80 790,147 690,214 590,147" fill="#e8ecd2" stroke="#30434d" stroke-width="2"/><text class="t" x="690" y="140" text-anchor="middle">dispatch</text><text class="s" x="690" y="165" text-anchor="middle">short / long</text>
+  <path class="a" d="M790 122H885V90"/><path class="a" d="M790 172H885V205"/>
+  <rect class="b" x="805" y="45" width="150" height="55" fill="#e4e2ee"/><text class="s" x="880" y="78" text-anchor="middle">short graph</text>
+  <rect class="b" x="805" y="205" width="150" height="55" fill="#e4e2ee"/><text class="s" x="880" y="238" text-anchor="middle">long graph</text>
+  <path class="a" d="M880 260V335H420V195"/>
+  <path class="a" d="M880 100V335"/>
+  <text class="s" x="650" y="320" text-anchor="middle">argmax token + context increment + KV append stay on GPU</text>
+  <rect class="b" x="240" y="360" width="520" height="45" fill="#dcecef"/><text class="s" x="500" y="388" text-anchor="middle">capture once, overwrite inputs, replay without hot-path allocation</text>
+</svg>

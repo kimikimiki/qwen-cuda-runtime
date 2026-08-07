@@ -6,12 +6,28 @@
   url={https://arxiv.org/abs/2505.09388}
 }
 
-@inproceedings{pagedattention,
-  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
-  author={Kwon, Woosuk and Li, Zhuohan and Zhuang, Siyuan and others},
-  booktitle={Proceedings of the 29th Symposium on Operating Systems Principles},
-  year={2023},
-  url={https://arxiv.org/abs/2309.06180}
+@inproceedings{transformer,
+  title={Attention Is All You Need},
+  author={Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and others},
+  booktitle={Advances in Neural Information Processing Systems},
+  year={2017},
+  url={https://arxiv.org/abs/1706.03762}
+}
+
+@article{rope,
+  title={RoFormer: Enhanced Transformer with Rotary Position Embedding},
+  author={Su, Jianlin and Lu, Yu and Pan, Shengfeng and others},
+  journal={Neurocomputing},
+  year={2024},
+  url={https://arxiv.org/abs/2104.09864}
+}
+
+@inproceedings{flashattention,
+  title={FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness},
+  author={Dao, Tri and Fu, Daniel Y. and Ermon, Stefano and others},
+  booktitle={Advances in Neural Information Processing Systems},
+  year={2022},
+  url={https://arxiv.org/abs/2205.14135}
 }
 
 @article{flashattention2,
@@ -22,29 +38,68 @@
   url={https://arxiv.org/abs/2307.08691}
 }
 
+@inproceedings{pagedattention,
+  title={Efficient Memory Management for Large Language Model Serving with PagedAttention},
+  author={Kwon, Woosuk and Li, Zhuohan and Zhuang, Siyuan and others},
+  booktitle={Proceedings of the 29th Symposium on Operating Systems Principles},
+  year={2023},
+  url={https://arxiv.org/abs/2309.06180}
+}
+
+@online{cudaguide,
+  title={CUDA C++ Programming Guide},
+  author={{NVIDIA Corporation}},
+  url={https://docs.nvidia.com/cuda/cuda-c-programming-guide/},
+  urldate={2026-08-07}
+}
+
+@online{amperetuning,
+  title={NVIDIA Ampere GPU Architecture Tuning Guide},
+  author={{NVIDIA Corporation}},
+  url={https://docs.nvidia.com/cuda/archive/11.0/ampere-tuning-guide/index.html},
+  urldate={2026-08-07}
+}
+
 @online{pytorchcustomops,
   title={Custom C++ and CUDA Operators},
   author={{PyTorch Contributors}},
   url={https://docs.pytorch.org/tutorials/advanced/cpp_custom_ops.html},
-  urldate={2026-07-15}
+  urldate={2026-08-07}
 }
+
 @online{pytorchregistration,
   title={Operator Registration API},
   author={{PyTorch Contributors}},
   url={https://docs.pytorch.org/cppdocs/api/library/registration.html},
-  urldate={2026-07-15}
-}
-
-@online{vllmrepo,
-  title={vLLM: A High-Throughput and Memory-Efficient Inference and Serving Engine for LLMs},
-  author={{vLLM Contributors}},
-  url={https://github.com/vllm-project/vllm},
-  urldate={2026-07-15}
+  urldate={2026-08-07}
 }
 
 @online{qwenhf,
   title={Hugging Face Qwen3 Implementation},
   author={{Hugging Face Contributors}},
   url={https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen3/modeling_qwen3.py},
-  urldate={2026-07-15}
+  urldate={2026-08-07}
+}
+
+@online{vllmrepo,
+  title={vLLM: A High-Throughput and Memory-Efficient Inference and Serving Engine for LLMs},
+  author={{vLLM Contributors}},
+  url={https://github.com/vllm-project/vllm},
+  urldate={2026-08-07}
+}
+
+@online{oneflowsoftmax,
+  title={如何实现一个高效的 Softmax CUDA kernel？},
+  author={{OneFlow 一流科技}},
+  year={2021},
+  url={https://www.oneflow.org/a/share/jishuboke/54.html},
+  urldate={2026-08-07}
+}
+
+@online{dlogcub,
+  title={CUDA 学习之路[9]：CUB 归约的分层设计},
+  author={杜子源},
+  year={2026},
+  url={https://dlog.com.cn/posts/cuda09/cub/},
+  urldate={2026-08-07}
 }

@@ -1,0 +1,154 @@
+\chapter{基础融合：RMSNorm、Residual 与 SwiGLU}
+\label{chap:elementwise-fusion}
+
+\section{为什么 elementwise 算子也值得写 CUDA}
+
+RMSNorm 和 SwiGLU 的 FLOP 不多，但会读取和写入整段 activation。若用多个 PyTorch primitive 拼接，
+每个 primitive 可能形成独立 kernel 和中间 tensor。对 decode 的 \shape{[1,1,1024]} 小 tensor，
+launch 成本明显；对 prefill 的大 tensor，中间 global-memory 流量明显。
+
+这里优化的目标不是提高数学 FLOP/s，而是：
+
+\begin{equation}
+\text{更少 launch}+\text{更少中间 bytes}+\text{FP32 归约正确性}.
+\end{equation}
+
+\section{RMSNorm 的两遍数据流}
+
+式~\eqref{eq:rmsnorm} 需要先知道整行平方和，才能归一化每个元素。单个 CTA 负责一行：
+
+\begin{enumerate}
+  \item 256 个线程按 stride 读取该行，累加线程私有 FP32 square sum；
+  \item 每个 warp 用 shuffle 求和；
+  \item 8 个 warp 的 lane 0 把结果写入 8 个 shared float；
+  \item warp 0 完成第二级归约，算 inverse RMS；
+  \item 所有线程第二遍读取行元素，乘 inverse RMS 和权重，写输出。
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[node distance=6mm and 9mm]
+  \node[data] (read) {Row $x[0:d)$};
+  \node[compute,right=of read] (local) {Thread partial\\FP32 $\sum x^2$};
+  \node[compute,right=of local] (warp) {8 warp sums};
+  \node[compute,right=of warp] (block) {Block sum\\$r=\mathrm{rsqrt}$};
+  \node[compute,below=of block] (scale) {$y_k=x_krw_k$};
+  \node[data,left=of scale] (write) {BF16 output};
+  \draw[flow] (read) -- (local);
+  \draw[flow] (local) -- (warp);
+  \draw[flow] (warp) -- (block);
+  \draw[flow] (block) -- (scale);
+  \draw[flow] (read.south) |- (scale.west);
+  \draw[flow] (scale) -- (write);
+\end{tikzpicture}
+\captionof{figure}{RMSNorm 必须先归约、再缩放，因此至少需要逻辑上的两遍元素访问。}
+\end{center}
+
+核心代码：
+
+\begin{lstlisting}[language=C++,caption={一个 CTA 归一化一行}]
+float square_sum = 0.0f;
+for (int col = threadIdx.x; col < cols; col += blockDim.x) {
+  const int64_t index = row * cols + col;
+  const float value = to_float(input[index]);
+  square_sum += value * value;  // FP32 thread-local accumulation
+}
+
+square_sum = warp_sum(square_sum);
+if (lane == 0) {
+  warp_sums[warp] = square_sum; // 仅写 8 个 shared float
+}
+__syncthreads();
+// warp 0 再归约 warp_sums，并广播 inverse_rms。
+\end{lstlisting}
+
+固定 256 threads 适合本项目 1024 维 layer norm：每线程约处理 4 个元素。它不是对所有宽度的最优
+dispatch；128 维 Q/K head norm 已被专用单-warp 融合 kernel 接管。
+
+\section{Residual addition 为什么可以一起做}
+
+朴素数据流：
+
+\begin{align}
+\tensor{R}'&=\tensor{R}+\tensor{\Delta},\\
+\tensor{Y}&=\operatorname{RMSNorm}(\tensor{R}').
+\end{align}
+
+若分两个 kernel，第一个读取 $R,\Delta$ 并写 $R'$；第二个再读 $R'$ 两遍并写 $Y$。融合 kernel 在
+第一遍平方和时顺便计算并原地写 residual：
+
+\begin{lstlisting}[language=C++,caption={编译期选择是否融合 residual}]
+float value = to_float(input[index]);
+if constexpr (AddResidual) {
+  value += to_float(residual[index]);
+  residual[index] = from_float<scalar_t>(value);
+}
+square_sum += value * value;
+\end{lstlisting}
+
+模板参数 \code{AddResidual} 在编译期消除分支，生成 standalone 与 fused 两个 kernel 实例。第二遍
+直接从 residual 读取已加和的值。代价是 residual 必须可写，schema 必须标注 mutation。
+
+\section{数值顺序为什么会影响 token}
+
+融合实现先用 FP32 相加，再写 BF16 residual，再重新读取 BF16 做归一化；参考框架可能在不同点舍入。
+浮点加法不满足严格结合律：
+
+\begin{equation}
+\operatorname{round}(\operatorname{round}(a+b)+c)
+\ne
+\operatorname{round}(a+\operatorname{round}(b+c)).
+\end{equation}
+
+误差通常很小，但 logits 中两个候选非常接近时，argmax 可能改变，之后自由生成上下文不同，整段文本
+就会分叉。因此正确性既看误差，也看 top-1 和多步 token，不要求不同 reduction order 逐 bit 相同。
+
+\section{Packed SwiGLU 的地址关系}
+
+packed gate-up tensor shape 是 \shape{[...,2d\_ff]}。设扁平输出元素 index 为 $n$，每行输出宽度
+$d_{ff}=3072$：
+
+\begin{align}
+\operatorname{row}&=\left\lfloor n/d_{ff}\right\rfloor,\\
+\operatorname{col}&=n\bmod d_{ff},\\
+\operatorname{base}&=2d_{ff}\cdot\operatorname{row}.
+\end{align}
+
+对应 gate 与 up 地址：
+
+\begin{align}
+g&=\code{gate\_up[base+col]},\\
+u&=\code{gate\_up[base+d\_ff+col]}.
+\end{align}
+
+输出为
+
+\begin{equation}
+z=\frac{g}{1+\exp(-g)}u.
+\end{equation}
+
+\begin{lstlisting}[language=C++,caption={一个线程完成一个 SwiGLU 输出}]
+const float gate = to_float(gate_up[packed_offset + col]);
+const float up = to_float(gate_up[packed_offset + width + col]);
+const float silu = gate / (1.0f + __expf(-gate));
+output[index] = from_float<scalar_t>(silu * up);
+\end{lstlisting}
+
+计算在 FP32 中执行，最终转换回输入 dtype。grid-stride loop 让 grid 不超过 4096 blocks，同时支持大
+prefill tensor。gate 和 up 在两段连续内存中，相同 warp 的 gate 读取彼此连续，up 读取也彼此连续。
+
+\section{为什么没有把 down projection 也融合}
+
+理论上可以把 SwiGLU 与后续 GEMM 融合，但要让自定义 kernel 同时达到 cuBLAS BF16 GEMM 的 tile、
+Tensor Core 和流水效率。本项目做过固定 shape WMMA+SwiGLU 实验，结果只有 cuBLAS+独立 SwiGLU 的
+0.70 倍，故删除。减少一次 activation 读写不足以补偿更慢 GEMM。
+
+\begin{codepath}
+RMSNorm 位于 \code{csrc/rms\_norm.cu}，模板参数区分 standalone/fused residual；SwiGLU 位于
+\code{csrc/activation.cu}。通用 \code{warp\_sum} 和 dtype conversion 位于
+\code{csrc/common.cuh}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能画出 RMSNorm 的两级归约，解释 residual fusion 少掉哪次 global-memory 往返，并从 packed
+\shape{[2d\_ff]} 行推导 gate/up 地址。
+\end{checkpoint}

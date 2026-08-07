@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 330" role="img" aria-labelledby="title desc">
+  <title id="title">Project learning map</title>
+  <desc id="desc">A left-to-right path from model math through runtime bottlenecks to CUDA kernels and validation.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#293b47"/></marker>
+    <style>.box{rx:16;stroke:#293b47;stroke-width:2}.t{font:600 20px sans-serif;fill:#17252e}.s{font:15px sans-serif;fill:#435762}.a{stroke:#293b47;stroke-width:2.5;marker-end:url(#arrow)}</style>
+  </defs>
+  <rect width="1000" height="330" fill="#f7f4ed"/>
+  <text x="50" y="48" class="t" font-size="26">One continuous reasoning chain</text>
+  <rect class="box" x="50" y="95" width="190" height="150" fill="#dcecef"/>
+  <text class="t" x="145" y="135" text-anchor="middle">Model math</text>
+  <text class="s" x="145" y="170" text-anchor="middle">shape and dtype</text>
+  <text class="s" x="145" y="195" text-anchor="middle">decoder data flow</text>
+  <text class="s" x="145" y="220" text-anchor="middle">prefill vs decode</text>
+  <path class="a" d="M240 170H295"/>
+  <rect class="box" x="300" y="95" width="190" height="150" fill="#f3dfd6"/>
+  <text class="t" x="395" y="135" text-anchor="middle">Performance model</text>
+  <text class="s" x="395" y="170" text-anchor="middle">weight traffic</text>
+  <text class="s" x="395" y="195" text-anchor="middle">KV traffic</text>
+  <text class="s" x="395" y="220" text-anchor="middle">launch overhead</text>
+  <path class="a" d="M490 170H545"/>
+  <rect class="box" x="550" y="95" width="190" height="150" fill="#e8ecd2"/>
+  <text class="t" x="645" y="135" text-anchor="middle">CUDA mechanisms</text>
+  <text class="s" x="645" y="170" text-anchor="middle">fusion and paging</text>
+  <text class="s" x="645" y="195" text-anchor="middle">online reduction</text>
+  <text class="s" x="645" y="220" text-anchor="middle">graph and W8A16</text>
+  <path class="a" d="M740 170H795"/>
+  <rect class="box" x="800" y="95" width="150" height="150" fill="#e4e2ee"/>
+  <text class="t" x="875" y="135" text-anchor="middle">Evidence</text>
+  <text class="s" x="875" y="170" text-anchor="middle">operator tests</text>
+  <text class="s" x="875" y="195" text-anchor="middle">quality gates</text>
+  <text class="s" x="875" y="220" text-anchor="middle">full requests</text>
+  <text class="s" x="500" y="292" text-anchor="middle">Every optimization must state mechanism, applicable shape, cost, and measured result.</text>
+</svg>

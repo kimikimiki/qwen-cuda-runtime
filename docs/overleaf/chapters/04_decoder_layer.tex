@@ -1,0 +1,328 @@
+\chapter{逐步走完一个 Decoder Layer}
+\label{chap:decoder-layer}
+
+\section{本章目标：每一步都写出 shape}
+
+设当前层输入为
+
+\begin{equation}
+\tensor{X}\in\R^{B\times S\times d},\qquad d=1024.
+\end{equation}
+
+本章依次得到 attention 输出、第一条残差、MLP 输出和层输出。所有公式对 prefill/decode 都成立，
+差别只在 $S$ 和历史 K/V 的来源。
+
+\begin{center}
+\begin{tikzpicture}[node distance=5.5mm and 12mm]
+  \node[data,minimum width=42mm] (x) {$X$\\$[B,S,1024]$};
+  \node[compute,below=of x,minimum width=42mm] (n1) {Input RMSNorm};
+  \node[compute,below=of n1,minimum width=42mm] (attn) {GQA Attention\\QK Norm + RoPE};
+  \node[compute,below=of attn,minimum width=42mm] (oproj) {O projection};
+  \node[compute,below=of oproj,minimum width=42mm] (add1) {$+$ residual};
+  \node[compute,below=of add1,minimum width=42mm] (n2) {Post-attention RMSNorm};
+  \node[compute,below=of n2,minimum width=42mm] (mlp) {Packed gate/up + SwiGLU\\+ down projection};
+  \node[compute,below=of mlp,minimum width=42mm] (add2) {$+$ residual};
+  \node[data,below=of add2,minimum width=42mm] (out) {$X_{next}$\\$[B,S,1024]$};
+  \draw[flow] (x) -- (n1);
+  \draw[flow] (n1) -- (attn);
+  \draw[flow] (attn) -- (oproj);
+  \draw[flow] (oproj) -- (add1);
+  \draw[flow] (add1) -- (n2);
+  \draw[flow] (n2) -- (mlp);
+  \draw[flow] (mlp) -- (add2);
+  \draw[flow] (add2) -- (out);
+  \draw[flow] (x.east) -- ++(12mm,0) |- (add1.east);
+  \draw[flow] (add1.east) -- ++(18mm,0) |- (add2.east);
+\end{tikzpicture}
+\captionof{figure}{Qwen3 decoder layer 是两个 pre-norm 子层，每个子层都有 residual。}
+\end{center}
+
+\section{步骤 1：Input RMSNorm}
+
+对 $\tensor{X}$ 中每个 token 向量独立归一化。取某个请求 $b$、位置 $s$ 的向量
+$\tensor{x}=X_{b,s,:}\in\R^d$，先求均方：
+
+\begin{equation}
+\mu_2=\frac{1}{d}\sum_{k=0}^{d-1}x_k^2.
+\end{equation}
+
+再求 inverse RMS：
+
+\begin{equation}
+r=\frac{1}{\sqrt{\mu_2+\epsilon}}.
+\end{equation}
+
+最后乘每维可学习权重 $w_k$：
+
+\begin{equation}
+\hat{x}_k=x_k r w_k.
+\label{eq:rmsnorm}
+\end{equation}
+
+符号含义：$k$ 是 hidden dimension 下标，$d=1024$，$\epsilon=10^{-6}$ 防止全零输入导致除零，
+$\tensor{w}\in\R^{1024}$。RMSNorm 与 LayerNorm 的区别是它不减均值，也没有 bias。
+
+输出 $\hat{\tensor{X}}$ 的 shape 仍为 \shape{[B,S,1024]}。平方和、除法和乘法在 FP32 中完成，写回
+BF16。
+
+\section{步骤 2：Packed QKV projection}
+
+一次线性层计算
+
+\begin{equation}
+\tensor{P}=\hat{\tensor{X}}\tensor{W}_{qkv}^{\mathsf T},
+\qquad
+\tensor{W}_{qkv}\in\R^{4096\times1024}.
+\end{equation}
+
+所以
+
+\begin{equation}
+\tensor{P}\in\R^{B\times S\times4096}.
+\end{equation}
+
+最后一维按 $2048+1024+1024$ 切分：
+
+\begin{align}
+\tensor{Q}_{raw}&\in\R^{B\times S\times16\times128},\\
+\tensor{K}_{raw}&\in\R^{B\times S\times8\times128},\\
+\tensor{V}&\in\R^{B\times S\times8\times128}.
+\end{align}
+
+下标形式是
+
+\begin{align}
+Q_{b,s,h,:}&=\sum_{k=0}^{d-1}W^Q_{h,:,k}\hat{X}_{b,s,k},\\
+K_{b,s,j,:}&=\sum_{k=0}^{d-1}W^K_{j,:,k}\hat{X}_{b,s,k},\\
+V_{b,s,j,:}&=\sum_{k=0}^{d-1}W^V_{j,:,k}\hat{X}_{b,s,k}.
+\end{align}
+
+$h$ 是 16 个 query head 的下标，$j$ 是 8 个 KV head 的下标；冒号表示该 head 的 128 维向量。
+
+\section{步骤 3：Q/K Head RMSNorm}
+
+Qwen3 还会对每个 Q/K head 独立做 RMSNorm\cite{qwen3,qwenhf}。以 query 为例：
+
+\begin{equation}
+\bar{Q}_{b,s,h,r}
+=w^Q_r Q_{b,s,h,r}
+\left(
+\frac{1}{D}\sum_{u=0}^{D-1}Q_{b,s,h,u}^2+\epsilon
+\right)^{-1/2}.
+\end{equation}
+
+这里 $r,u$ 都是 head 内维度下标，$D=128$。Q/K Norm 权重 shape 是 \shape{[128]}，在所有 head 和
+token 之间共享，不是 \shape{[1024]}。
+
+\section{步骤 4：RoPE 把位置变成旋转角度}
+
+attention 若不加入位置信息，只知道有哪些 token，不知道顺序。Rotary Position Embedding（RoPE）
+把位置编码为 Q/K 各二维子空间中的旋转\cite{rope}。
+
+先对偶数 frequency index $2i$ 定义 inverse frequency：
+
+\begin{equation}
+\omega_i=\theta^{-2i/D},
+\qquad 0\le i<D/2,
+\end{equation}
+
+其中 $\theta=10^6$，$D=128$。位置 $p$ 的角度为
+
+\begin{equation}
+\phi_{p,i}=p\omega_i.
+\end{equation}
+
+二维向量 $(a,b)$ 旋转角度 $\phi$ 的公式来自旋转矩阵：
+
+\begin{equation}
+\begin{bmatrix}a'\\b'\end{bmatrix}
+=
+\begin{bmatrix}
+\cos\phi&-\sin\phi\\
+\sin\phi&\cos\phi
+\end{bmatrix}
+\begin{bmatrix}a\\b\end{bmatrix}.
+\end{equation}
+
+展开得到
+
+\begin{align}
+a'&=a\cos\phi-b\sin\phi,\\
+b'&=b\cos\phi+a\sin\phi.
+\end{align}
+
+Qwen/Llama 的 half-rotation 实现把 128 维向量拆成前后两个 64 维半向量：
+
+\begin{equation}
+\tensor{x}=[\tensor{x}^{(1)},\tensor{x}^{(2)}],
+\end{equation}
+
+定义
+
+\begin{equation}
+\operatorname{rotate\_half}(\tensor{x})
+=[-\tensor{x}^{(2)},\tensor{x}^{(1)}].
+\end{equation}
+
+于是
+
+\begin{equation}
+\operatorname{RoPE}(\tensor{x},p)
+=\tensor{x}\odot\cos\tensor{\phi}_p
++\operatorname{rotate\_half}(\tensor{x})\odot\sin\tensor{\phi}_p,
+\label{eq:rope}
+\end{equation}
+
+$\odot$ 表示逐元素乘。项目预先计算每个位置的 cos/sin 表，shape 为
+\shape{[40960,128]}，decode 时只按 position 读取一行。
+
+\section{步骤 5：GQA 的 head 映射}
+
+如果 16 个 query head 各有独立 K/V，就是 multi-head attention。Qwen3 使用 grouped-query
+attention（GQA）：8 个 KV head，每个服务 $G=2$ 个 query head。
+
+query head $h$ 对应的 KV head 是
+
+\begin{equation}
+j(h)=\left\lfloor\frac{h}{G}\right\rfloor
+=\left\lfloor\frac{h}{2}\right\rfloor.
+\end{equation}
+
+所以 $h=0,1$ 共用 $j=0$；$h=2,3$ 共用 $j=1$，依次类推。
+
+\begin{center}
+\begin{tikzpicture}[scale=0.82]
+  \foreach \j in {0,...,7} {
+    \node[data,minimum width=12mm] (k\j) at (2.2*\j,0) {KV \j};
+    \node[compute,minimum width=10mm] (qA\j) at (2.2*\j-0.5,-1.5) {Q \the\numexpr2*\j\relax};
+    \node[compute,minimum width=10mm] (qB\j) at (2.2*\j+0.5,-1.5) {Q \the\numexpr2*\j+1\relax};
+    \draw[flow] (qA\j) -- (k\j);
+    \draw[flow] (qB\j) -- (k\j);
+  }
+\end{tikzpicture}
+\captionof{figure}{Qwen3-0.6B 的 $G=2$ GQA 映射。}
+\end{center}
+
+GQA 把 KV Cache head 数从 16 减到 8，理想情况下减半 K/V 存储与读取。代价是两个 query head 共享
+同一组 K/V，表达能力介于 MHA 和单 KV head 的 MQA 之间。
+
+\section{步骤 6：Scaled dot-product attention}
+
+对位置 $s$ 的 query head $h$，与可见历史位置 $t$ 的 key 做点积：
+
+\begin{equation}
+a_{s,t,h}
+=\frac{1}{\sqrt{D}}
+\sum_{r=0}^{D-1}Q_{s,h,r}K_{t,j(h),r}.
+\label{eq:attention-score}
+\end{equation}
+
+$1/\sqrt{D}=1/\sqrt{128}$ 防止维度增大时点积方差过大。prefill 使用 causal mask：$t>s$ 的位置不可见；
+decode 的 query 位于序列末尾，所有 cache 中有效位置都可见。
+
+把 score 变成概率：
+
+\begin{equation}
+p_{s,t,h}
+=\frac{\exp(a_{s,t,h})}
+{\sum_{u\in\mathcal{C}(s)}\exp(a_{s,u,h})},
+\end{equation}
+
+其中 $\mathcal{C}(s)$ 是位置 $s$ 允许关注的位置集合。最后加权求和 value：
+
+\begin{equation}
+O_{s,h,r}=\sum_{t\in\mathcal{C}(s)}p_{s,t,h}V_{t,j(h),r}.
+\label{eq:attention-output}
+\end{equation}
+
+attention 输出 shape 为 \shape{[B,S,16,128]}，flatten 两个 head 维后为 \shape{[B,S,2048]}。
+
+\section{步骤 7：O projection 和第一条 residual}
+
+O projection 把 2048 宽 attention 输出投回 hidden size：
+
+\begin{equation}
+\tensor{A}=\operatorname{flatten}(\tensor{O})\tensor{W}_O^{\mathsf T},
+\qquad
+\tensor{W}_O\in\R^{1024\times2048}.
+\end{equation}
+
+$\tensor{A}\in\R^{B\times S\times1024}$，可以与层输入相加：
+
+\begin{equation}
+\tensor{U}=\tensor{X}+\tensor{A}.
+\end{equation}
+
+\section{步骤 8：Post-attention RMSNorm}
+
+对 $\tensor{U}$ 再执行式~\eqref{eq:rmsnorm}，但使用本层第二组 1024 维权重，得到
+$\hat{\tensor{U}}$。这一步的输出进入 MLP。
+
+\section{步骤 9：SwiGLU MLP}
+
+先计算 gate 和 up 两个投影：
+
+\begin{align}
+\tensor{G}&=\hat{\tensor{U}}\tensor{W}_{gate}^{\mathsf T},\\
+\tensor{R}&=\hat{\tensor{U}}\tensor{W}_{up}^{\mathsf T},
+\end{align}
+
+二者 shape 都是 \shape{[B,S,3072]}。SiLU 定义为
+
+\begin{equation}
+\operatorname{SiLU}(x)=x\sigma(x)
+=\frac{x}{1+\exp(-x)}.
+\end{equation}
+
+SwiGLU 中间值为
+
+\begin{equation}
+\tensor{Z}=\operatorname{SiLU}(\tensor{G})\odot\tensor{R}.
+\end{equation}
+
+最后 down projection：
+
+\begin{equation}
+\tensor{M}=\tensor{Z}\tensor{W}_{down}^{\mathsf T},
+\qquad
+\tensor{W}_{down}\in\R^{1024\times3072}.
+\end{equation}
+
+输出回到 \shape{[B,S,1024]}，再加第二条 residual：
+
+\begin{equation}
+\tensor{X}_{next}=\tensor{U}+\tensor{M}.
+\end{equation}
+
+项目把 $W_{gate}$、$W_{up}$ 拼成 \shape{[6144,1024]}，一次 GEMM 产生
+\shape{[B,S,6144]}，CUDA kernel 读取前后各 3072 元素完成 SiLU 与乘法。
+
+\section{Residual carrying 与代码为何看起来不一样}
+
+数学写法每个子层都显式执行一次加法。项目保存：
+
+\begin{itemize}
+  \item \code{residual}：到当前点为止的累计主干；
+  \item \code{hidden\_states}：尚未加回的 attention 或 MLP delta。
+\end{itemize}
+
+\code{fused\_add\_rms\_norm(delta, residual, weight)} 同时做
+
+\begin{align}
+\tensor{R}&\leftarrow\tensor{R}+\tensor{\Delta},\\
+\tensor{Y}&\leftarrow\operatorname{RMSNorm}(\tensor{R}).
+\end{align}
+
+因此循环中看不到单独的 \code{residual + delta}，但代数等价。这样把一次全 tensor 加法和一次
+RMSNorm 融成一个 kernel，少一次中间写回和一次 launch。
+
+\begin{codepath}
+逐层执行位于 \code{QwenForCausalLM.\_forward\_hidden}；attention 位于
+\code{QwenAttention.forward}；MLP 位于 \code{QwenMLP.forward}。建议阅读时在纸上维护
+\code{hidden\_states} 和 \code{residual} 两列。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能不看图写出一个 layer 的 9 个步骤，解释 Q/K head norm 与 layer RMSNorm 的宽度差异，
+推导 RoPE 二维旋转，并从 query head $h$ 算出对应 KV head $\lfloor h/2\rfloor$。
+\end{checkpoint}

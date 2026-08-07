@@ -1,0 +1,150 @@
+\chapter{CUDA Graph、显存复用与生成运行时}
+\label{chap:cuda-graph}
+
+\section{Eager Decode 的 CPU 路径}
+
+普通 eager 模式每生成一个 token，都要由 Python 调用 28 层模型，dispatcher 选择算子，C++ wrapper
+检查参数并启动 kernel。GPU kernel 本身越来越快后，重复的 host launch 路径会占明显比例。
+
+CUDA Graph capture 记录一组固定 GPU 操作及依赖，之后 replay 整张图。它减少的是重复 host 提交，
+不是减少模型 FLOP 或 KV bytes。
+
+\section{Graph capture 的四个约束}
+
+\begin{enumerate}
+  \item \textbf{shape 固定：}每次 replay 的 input/output shape 相同；
+  \item \textbf{地址固定：}graph 记录的 tensor storage 不能换地址；
+  \item \textbf{拓扑固定：}不能根据 GPU 动态值改变 kernel 数量；
+  \item \textbf{capture-safe：}不能在 capture 中做不支持的同步、CPU 回传或普通动态行为。
+\end{enumerate}
+
+decode 天然满足 shape 固定：每步输入都是 \shape{[1,1]} token，hidden 和 logits shape 不变。变化的是
+token 值、position、context length 和 cache 内容，因此把它们保存在固定地址的 GPU tensor 中。
+
+\section{静态 tensor 与动态内容}
+
+\code{CUDAGraphDecodeRunner} 初始化：
+
+\begin{align}
+\code{input\_ids}&:\shape{[1,1]}\ \text{INT64},\\
+\code{token\_history}&:\shape{[S_{max}]}\ \text{INT64},\\
+\code{cache.context\_lens}&:\shape{[1]}\ \text{INT32}.
+\end{align}
+
+地址固定，但每次 replay 前后用 GPU copy/scatter 改变内容。
+
+\section{一张 decode graph 内部发生什么}
+
+假设 replay 前 cache length 为 $c$，\code{input\_ids} 保存位置 $c$ 的 token：
+
+\begin{enumerate}
+  \item \code{model.decode} 用 position $c$ 写该 token 的 K/V；
+  \item attention 读取长度 $c+1$ 的 cache；
+  \item 28 层、final norm、LM head 产生下一 token logits；
+  \item GPU argmax 得到下一 token；
+  \item \code{model.decode} 已把 context length 更新为 $c+1$；
+  \item scatter 把预测 token 写到 \code{token\_history[c+1]}；
+  \item copy 把它写回静态 \code{input\_ids}，供下一次 replay。
+\end{enumerate}
+
+\begin{center}
+\begin{tikzpicture}[node distance=5mm]
+  \node[data] (in) {static input ID\\position $c$};
+  \node[compute,right=of in] (model) {decode graph\\28 layers};
+  \node[storage,right=of model] (cache) {append K/V\\$c\to c+1$};
+  \node[compute,below=of cache] (argmax) {LM head + argmax};
+  \node[data,left=of argmax] (history) {history[$c+1$]};
+  \draw[flow] (in) -- (model);
+  \draw[flow] (model) -- (cache);
+  \draw[flow] (cache) -- (argmax);
+  \draw[flow] (argmax) -- (history);
+  \draw[flow] (history.west) -- ++(-8mm,0) |- (in.south);
+\end{tikzpicture}
+\captionof{figure}{token、position 和 cache 内容变化，但所有 storage 地址保持固定。}
+\end{center}
+
+\section{为什么 prefill 产生的第一个 token 单独处理}
+
+prefill 最后位置 logits 直接产生输出 token 1。graph runner 把它写到
+\code{token\_history[prompt\_length]}，随后只 replay $T-1$ 次。若 replay $T$ 次，会多生成一个 token；
+若把第一个 token 记入 decode 吞吐分子，会让指标与实际 graph 次数不一致。
+
+\section{Warmup、Capture、Reset}
+
+capture 前先 eager decode 3 次，触发 lazy initialization、库 kernel 选择和 allocator 状态；同步后 reset
+cache，再进入 \code{torch.cuda.graph}。capture 完成后恢复：
+
+\begin{itemize}
+  \item native attention mode 为 auto；
+  \item context length 为 0；
+  \item token history 和 static input 清零。
+\end{itemize}
+
+warmup 的输出不是用户结果，reset 防止 warmup K/V 混入真实请求。
+
+\section{Native 为什么 capture 两张图}
+
+short attention 只有一个 kernel，long attention 是 partition+reduction，拓扑不同。若 capture auto 路径，
+可能每层同时记录两个 launch，再由 context return。项目分别 capture \code{short}、\code{long}：
+
+\begin{equation}
+\operatorname{graph}(c)=
+\begin{cases}
+G_{short},&c\le256,\\
+G_{long},&c>256.
+\end{cases}
+\end{equation}
+
+host 已知 $c=\text{prompt length}+\text{step}$，选择不需要 GPU 同步。production 后端只用一个
+\code{auto} graph，因为内部 vLLM op 自行处理。
+
+\section{显存池如何避免热路径 malloc}
+
+项目在初始化时一次性分配模型权重、RoPE 表、完整 KV storage、block table、context length、静态 input
+和 token history。PyTorch caching allocator 管理常规 tensor；CUDA Graph capture 使用 graph-private
+memory pool 保证 capture 中的输出/scratch 地址在 replay 时不变。
+
+这与“每 token 手写一个 malloc/free”相反：
+
+\begin{itemize}
+  \item cache reset 只写一个 INT32 length；
+  \item graph replay 不创建新的 Python tensor；
+  \item long attention scratch 在 capture 的 graph pool 中复用；
+  \item graph 返回后才把最终 token history 一次性复制到 CPU。
+\end{itemize}
+
+\section{EOS 为什么影响快路径}
+
+如果每步都要判断 token 是否为 EOS，最直接写法是 \code{token.item()}，这会让 CPU 等 GPU。项目只有
+\code{ignore\_eos=True} 时使用无逐 token 同步 graph 快路径；正常用户生成可设为 false，及时停止但
+吞吐包含同步代价。
+
+服务级实现可以在设备端维护 finished mask，并让固定步数 graph 对 finished request no-op；本项目的
+batch-one 教学运行时没有实现该调度复杂度。
+
+\section{GenerationResult 的计时边界}
+
+\code{InferenceEngine.generate} 分别同步测量 prefill 和 decode，返回
+\code{prefill\_seconds} 与 \code{decode\_seconds}。tokenization 在 prefill 计时前，detokenization 在
+decode 计时后，因此这两个字段是模型阶段时间，不是用户 API 的全墙钟延迟。
+
+\section{运行时限制}
+
+\begin{itemize}
+  \item CUDA Graph 快路径只支持 batch 1；
+  \item prefill 一个 batch 内要求等长、无 padding mask；
+  \item graph capture 与最大输出长度、cache capacity 绑定；
+  \item 没有 continuous batching、request scheduler、抢占、prefix cache；
+  \item fixed SM86 build，不是通用部署 wheel；
+  \item production attention 对 vLLM 是可选运行时依赖。
+\end{itemize}
+
+\begin{codepath}
+graph capture/replay 位于 \code{qwen\_cuda\_runtime/engine.py::CUDAGraphDecodeRunner}；公开生成接口位于
+\code{InferenceEngine.generate}；持久 cache storage 位于 \code{runtime/cache.py}。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能逐步说明一张 decode graph 如何从位置 $c$ 的输入 token 产生位置 $c+1$ 的 token；解释静态
+地址与动态内容的区别、graph pool 的作用，以及为什么 EOS 和 short/long 分支会影响 capture 设计。
+\end{checkpoint}

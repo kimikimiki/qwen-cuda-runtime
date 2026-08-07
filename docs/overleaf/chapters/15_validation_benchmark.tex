@@ -1,0 +1,254 @@
+\chapter{正确性、质量门禁与 Benchmark 结果}
+\label{chap:validation}
+
+\section{“能生成中文”为什么不是正确性证明}
+
+大模型有冗余，即使某层索引错一点，也可能生成语法通顺的文本。正确性必须从局部到整体建立：
+
+\begin{enumerate}
+  \item 单算子与明确数学 oracle 比较；
+  \item cache layout 和跨 page 地址逐元素检查；
+  \item 整模型 logits/top-1 与 Hugging Face 比较；
+  \item 量化用多 prompt、teacher-forced 多步质量门禁；
+  \item 性能只在前四项通过后报告。
+\end{enumerate}
+
+\section{单算子测试}
+
+当前 \code{pytest} 有 7 个 CUDA 测试：
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+算子 & 参考定义 & 重点 \\
+\midrule
+RMSNorm 128 & FP32 PyTorch 公式 & head-width reduction \\
+RMSNorm 1024 & FP32 PyTorch 公式 & layer-width reduction \\
+Fused residual RMSNorm & 显式 add + RMSNorm & 输出和原地 residual \\
+SwiGLU & FP32 SiLU(gate)$\times$up & packed 两半地址 \\
+W8A16 & 显式 group dequant + linear & INT8 packing/scale/FP32 sum \\
+QK fusion/cache & PyTorch norm+RoPE & contiguous Q/K 与 packed K/V \\
+PagedAttention & einsum + softmax & GQA、跨 page、online softmax \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+随机输入使用固定 seed。BF16 容差按算子数值特性设置，而不是一律要求 bitwise equal。例如 attention
+经过 dot、exp、reduction，容差大于纯 cache copy；V cache 写入没有算术，要求完全相同。
+
+最终环境结果：
+
+\begin{equation}
+\texttt{7 passed}.
+\end{equation}
+
+两条 warning 来自 SWIG 类型弃用，与项目 CUDA 算子无关。
+
+\section{整模型对齐}
+
+\code{tests/validate\_model.py} 先加载 Hugging Face Qwen3 BF16 + SDPA，生成参考 first-step logits 和
+8 个 greedy tokens；释放参考模型后再加载 custom runtime，避免 6 GiB GPU 同时容纳两套模型。
+
+指标包括：
+
+\begin{itemize}
+  \item first-step top-1 是否相同；
+  \item first-step mean/max absolute logit error；
+  \item 8 步中 token match count；
+  \item native/production backend 和量化模式。
+\end{itemize}
+
+验收要求 first top-1 相同，8 步至少前 7 步一致。第 8 步可能因 BF16 reduction order 让非常接近的
+候选交换顺序。这不是忽略错误，而是同时使用 logits 误差与 token 序列定位差异来源。
+
+\section{为什么量化必须 teacher forcing}
+
+自由生成一旦在第 8 步选了不同 token，第 9 步的输入上下文已经不同，后续全部不匹配，无法区分
+“每步量化误差”与“早期分叉传播”。teacher forcing 每一步都给 BF16 exact runtime 选出的 token，
+让两模型在相同上下文上比较下一个 top-1。
+
+5 类 prompt 覆盖英文解释、中文解释、代码、算术和精度概念，每类 32 步，共 160 个决策。LM-head-only
+W8A16 结果：
+
+\begin{center}
+\begin{tabular}{lr}
+\toprule
+指标 & 结果 \\
+\midrule
+First-step top-1 match & 100\% \\
+Teacher-forced top-1 match & 99.375\%（159/160） \\
+Mean first-step absolute logit error & 0.0169981 \\
+Max first-step absolute logit error & 0.1279297 \\
+质量门槛 & $\ge99\%$，通过 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+全层 W8A16 为 96.25\%，未通过并从正式模式删除。99.375\% 也不等于“自由生成 99.375\% 一样”，
+更不能宣称量化无损。
+
+\section{Microbenchmark 的作用与限制}
+
+W8A16 microbenchmark 每个 shape warmup 10 次、测量 30 次 CUDA Event latency，报告中位数：
+
+\begin{center}
+\begin{tabular}{lrrrr}
+\toprule
+Projection & BF16 cuBLAS & W8A16 & Speedup & Mean abs error \\
+\midrule
+QKV $1024\to4096$ & 0.05632 ms & 0.03443 ms & 1.64x & 0.00540 \\
+O $2048\to1024$ & 0.06246 ms & 0.03789 ms & 1.65x & 0.00539 \\
+Gate-up $1024\to6144$ & 0.07322 ms & 0.03174 ms & 2.31x & 0.00501 \\
+Down $3072\to1024$ & 0.06912 ms & 0.04045 ms & 1.71x & 0.00512 \\
+LM head $1024\to151936$ & 0.99072 ms & 0.50688 ms & 1.95x & 0.00530 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+microbenchmark 说明 kernel 有减少 bytes 的潜力，但不能说明全层量化质量合格，也不能直接等于端到端
+加速。最终只启用 LM head。
+
+\section{GPU 独占与实验环境}
+
+所有最终性能结果来自：
+
+\begin{itemize}
+  \item NVIDIA GeForce RTX 3060 Laptop GPU，SM86，6 GiB；
+  \item Driver 581.57；PyTorch 2.11.0+cu130；
+  \item CUDA runtime 13.0；nvcc 13.2；
+  \item vLLM 0.23.0；Qwen3-0.6B BF16；
+  \item batch 1，greedy，ignore EOS，输出固定 128 token；
+  \item 输入长度 128、1024、4096、8192；每 shape warmup 后同步重复 5 次，取中位数；
+  \item benchmark 启动前查询 \code{nvidia-smi --query-compute-apps}，发现其他 CUDA compute process
+  立即失败；Xwayland 仅为显示进程。
+\end{itemize}
+
+笔记本 GPU 仍可能受温度和功耗状态影响，所以保留每次 sample，而不是只保存一个最好值。
+
+\section{完整请求结果}
+
+表中 token/s 使用式~\eqref{eq:request-throughput}，包含 prefill 和 128 个输出 token：
+
+\begin{center}
+\begin{tabular}{rrrrrrr}
+\toprule
+Prompt & BF16 & W8A16 & vLLM & BF16/vLLM & W8/BF16 & W8/vLLM \\
+\midrule
+128 & 191.85 & 211.75 & 160.77 & 1.193x & 1.104x & 1.317x \\
+1024 & 159.93 & 173.22 & 143.58 & 1.114x & 1.083x & 1.206x \\
+4096 & 96.32 & 100.64 & 101.50 & 0.949x & 1.045x & 0.992x \\
+8192 & 59.08 & 60.64 & 66.10 & 0.894x & 1.026x & 0.917x \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+三种 ratio 回答三个不同问题：
+
+\begin{align}
+R_{BF/vLLM}&=\frac{\text{本项目 BF16}}{\text{vLLM BF16}},\\
+R_{W8/BF}&=\frac{\text{本项目 W8A16}}{\text{本项目 BF16}},\\
+R_{W8/vLLM}&=\frac{\text{本项目 W8A16}}{\text{vLLM BF16}}.
+\end{align}
+
+真正表示“启用 LM-head W8A16 带来多少增量”的是 $R_{W8/BF}$，即短 prompt 10.4\%，8K 2.6\%。
+$R_{W8/vLLM}$ 是最终配置与外部 baseline 的比值，不是优化自身加速比。
+
+\begin{center}
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.94\textwidth,
+  height=7cm,
+  ybar,
+  bar width=7pt,
+  ylabel={complete-request output token/s},
+  xlabel={prompt tokens},
+  symbolic x coords={128,1024,4096,8192},
+  xtick=data,
+  ymin=0,
+  ymax=230,
+  legend style={at={(0.5,1.02)},anchor=south,legend columns=3},
+  grid=major
+]
+\addplot[fill=accentblue!65] coordinates {(128,191.85) (1024,159.93) (4096,96.32) (8192,59.08)};
+\addplot[fill=accent!70] coordinates {(128,211.75) (1024,173.22) (4096,100.64) (8192,60.64)};
+\addplot[fill=black!35] coordinates {(128,160.77) (1024,143.58) (4096,101.50) (8192,66.10)};
+\legend{BF16 production,LM-head W8A16,vLLM BF16}
+\end{axis}
+\end{tikzpicture}
+\captionof{figure}{完整请求吞吐。长 prompt 下 prefill/KV 占比增加，LM-head 收益下降。}
+\end{center}
+
+\section{Prefill 与 Decode 拆分}
+
+本项目两种配置的中位阶段结果：
+
+\begin{center}
+\begin{tabular}{rrrrr}
+\toprule
+Prompt & BF16 prefill & BF16 decode tok/s & W8 prefill & W8 decode tok/s \\
+\midrule
+128 & 16.84 ms & 195.28 & 15.90 ms & 215.84 \\
+1024 & 55.02 ms & 170.49 & 55.04 ms & 185.60 \\
+4096 & 261.37 ms & 118.96 & 259.43 ms & 125.47 \\
+8192 & 666.54 ms & 84.74 & 664.89 ms & 87.84 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+W8 只作用单-row LM head，因此 prefill 几乎不变；decode token/s 提升。随着 context 变长，每步
+attention 增加，固定 LM-head latency 占比下降。
+
+\section{Native 优化链}
+
+native backend 的 decode token/s 从最初到 dual graph：
+
+\begin{center}
+\begin{tabular}{rrrr}
+\toprule
+Prompt & Native before & After dual graph & Relative change \\
+\midrule
+128 & 112.61 & 122.36 & $+8.66\%$ \\
+1024 & 100.22 & 100.90 & $+0.68\%$ \\
+4096 & 72.01 & 72.36 & $+0.49\%$ \\
+8192 & 57.15 & 56.29 & $-1.51\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+128 的收益来自 grouped short path 和去掉无效 graph launch；长 context 受 KV bandwidth、partition 和
+笔记本热状态主导，8K 中位数没有改善。不能用 128 的 8.66\% 外推到 8K。
+
+Q/K fusion 对 prefill 中位时间相对初始版本改善约 7.3\%、8.2\%、6.8\%、4.7\%（对应四个 prompt
+长度），符合它减少逐 token Q/K 中间遍历的机制；decode 只有较小增量，因为每步 tensor 很小。
+
+\section{旧基线与新基线}
+
+旧基线日期 2026-07-16，只测试 128/1024，最大 runtime capacity 约 1168；新基线日期 2026-08-06，
+测试到 8192，capacity 为 8336。旧表的“qwen/vLLM 1.003x”与新表的“W8/vLLM 1.317x”还使用不同
+分子。因此 README 保留两个版本化 JSON，但主表只使用同一轮新结果，不把跨轮变化归因于优化。
+
+\section{能得出的结论与不能得出的结论}
+
+可以得出：
+
+\begin{itemize}
+  \item LM-head W8A16 对当前设备/shape 的 kernel latency 和短 prompt 端到端有收益；
+  \item 4K W8A16 完整请求与本次 vLLM 基本持平；
+  \item 8K 仍落后 vLLM 约 8.3\%，下一瓶颈是长 prompt prefill/attention；
+  \item native 短路径优化有效，但不是 production 性能替代。
+\end{itemize}
+
+不能得出：
+
+\begin{itemize}
+  \item 所有 GPU、batch、模型都能达到同样比例；
+  \item W8A16 对回答“无损”；
+  \item 本项目是完整 serving engine；
+  \item native paged attention 全面超过 vLLM；
+  \item 旧轮与新轮 baseline 差异全部来自代码优化。
+\end{itemize}
+
+\begin{checkpoint}
+你应该能解释 operator test、整模型对齐和 teacher forcing 的区别；能从表中选出真正的 W8 增量列；
+并能说明为什么 8K 的负结果必须保留。
+\end{checkpoint}

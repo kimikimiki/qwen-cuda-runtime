@@ -1,0 +1,195 @@
+\chapter{CUDA 基础：线程、内存、归约与性能上界}
+\label{chap:cuda-foundation}
+
+\section{CPU 发出任务，GPU 并行执行}
+
+一个 CUDA kernel 是在 GPU 上并行执行的函数。CPU 端使用
+
+\begin{lstlisting}[language=C++,caption={kernel 启动的基本形式}]
+kernel<<<grid_size, block_size, shared_bytes, stream>>>(arguments);
+\end{lstlisting}
+
+其中 grid 包含多个 thread block，一个 block 包含多个 thread。block 被调度到 streaming
+multiprocessor（SM）上执行；同一 block 内的线程可以使用 shared memory 和
+\code{\_\_syncthreads()} 协作。不同 block 不能依赖彼此到达同一个执行点。
+
+RTX 3060 Laptop 属于 Ampere SM86。本文不依赖某个具体 SM 数量，而只依赖 SM86 支持 BF16 Tensor
+Core、32-thread warp 和 CUDA 的标准内存模型\cite{amperetuning,cudaguide}。
+
+\section{Grid、Block、Warp、Lane}
+
+NVIDIA GPU 每 32 个线程组成一个 warp。warp 是硬件发射同一条指令的基本单位。线程在线程块中的
+warp 和 lane 编号为
+
+\begin{align}
+\operatorname{warp\_id}&=\left\lfloor\frac{\code{threadIdx.x}}{32}\right\rfloor,\\
+\operatorname{lane\_id}&=\code{threadIdx.x}\bmod32.
+\end{align}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.78]
+  \foreach \w in {0,...,3} {
+    \draw[rounded corners,thick] (0,-1.25*\w) rectangle (13,-1.25*\w+0.8);
+    \node[left] at (0,-1.25*\w+0.4) {Warp \w};
+    \foreach \g in {0,...,7} {
+      \draw[fill=accent!12] (0.2+1.58*\g,-1.25*\w+0.14)
+        rectangle (1.55+1.58*\g,-1.25*\w+0.66);
+      \node[font=\scriptsize] at (0.875+1.58*\g,-1.25*\w+0.4)
+        {lanes \the\numexpr\g*4\relax--\the\numexpr\g*4+3\relax};
+    }
+  }
+\end{tikzpicture}
+\captionof{figure}{一个 128-thread block 包含 4 个 warp；每个 warp 有 32 个 lane。}
+\end{center}
+
+本项目的 Q/K 融合 kernel 让一个 warp 负责一个 128 维 head。每个 lane 负责
+
+\begin{equation}
+\frac{D}{32}=\frac{128}{32}=4
+\end{equation}
+
+个元素。这种映射让一个 head 的归约和广播都停留在 warp 内。
+
+\section{SIMT 与分支发散}
+
+warp 中 32 个 lane 按 single-instruction multiple-thread（SIMT）方式执行。如果一半线程进入
+\code{if}，另一半进入 \code{else}，硬件通常需要分两轮执行并屏蔽不参与的 lane，这叫 branch
+divergence。
+
+边界检查如 \code{if (row >= rows) return;} 只影响最后一个 block，代价通常很小。若每个 token
+都根据不规则条件走不同路径，代价可能很大。因此项目把“短上下文还是长上下文”放到 host 侧
+CUDA Graph 选择中，而不是让每层同时执行两套有效工作。
+
+\section{GPU 内存层次}
+
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+存储 & 作用域 & 特点 & 本项目中的用途 \\
+\midrule
+register & thread & 最低延迟、数量有限 & Q/K 局部值、点积、online softmax 状态 \\
+shared memory & block & block 内可见、显式同步 & warp 部分归约、短 attention 合并 \\
+L1/L2 cache & device & 硬件管理 & 重复权重与 cache line 的机会性复用 \\
+global memory & device & 容量大、延迟高 & 权重、activation、KV pages、输出 \\
+constant/read-only & device & 适合广播/只读 & 本项目未单独依赖 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+“把数据放进 shared memory”不自动等于优化。它先要从 global memory 读进来，还会消耗每个 block
+的 shared-memory 配额并增加同步。只有多个线程会重复使用同一数据，或需要跨 warp 交换时，才可能
+抵消这些成本。
+
+\section{合并访存与对齐}
+
+一个 warp 的 lane 若访问连续地址，硬件可以把请求合并成较少的 memory transaction。例如 lane
+$\ell$ 读取 \code{input[base + lane]}，地址连续；若读取
+\code{input[base + lane * 127]}，地址分散，transaction 数量会增加。
+
+向量化加载把若干相邻标量合并成一个指令。本项目 W8A16 kernel 中：
+
+\begin{itemize}
+  \item 4 个 INT8 权重打包为 32-bit word；
+  \item 4 个 BF16 activation 打包为 64-bit word；
+  \item 32 个 lane 一轮覆盖 $32\times4=128$ 个值。
+\end{itemize}
+
+向量化的前提是连续、适当对齐，并且维度能整除向量宽度。host wrapper 因此要求 input feature
+能被 128 整除，而不是在热循环中处理任意尾部。
+
+\section{Shared-memory bank conflict}
+
+shared memory 被划分为多个 bank。warp 的不同 lane 访问不同 bank 时可以并行；多个 lane 访问同一
+bank 的不同地址会被串行化，称为 bank conflict。常见 GEMM tile 会给 shared-memory 行增加 padding，
+例如把宽度 32 改成 33，避免转置访问时所有 lane 落入同一 bank。
+
+本项目的短 attention shared tensor 使用最后一维 $D=128$，warp lane 写入不同 dimension：
+
+\begin{equation}
+\operatorname{dim}=\operatorname{lane}+32\times\operatorname{item}.
+\end{equation}
+
+同一轮 item 中 lane 连续，避免了最坏的同 bank 同列访问。若未来改变 $D$ 或元素布局，必须重新检查
+bank mapping，不能直接复制 launch 参数。
+
+\section{Warp shuffle 归约}
+
+归约把多个值合成一个值，例如求和或最大值。warp shuffle 可以在线程寄存器之间交换值：
+
+\begin{lstlisting}[language=C++,caption={项目通用的 warp 求和结构}]
+// 每个 lane 先持有自己的 partial。
+for (int offset = 16; offset > 0; offset /= 2) {
+  // lane 0 依次得到来自 16、8、4、2、1 距离的部分和。
+  partial += __shfl_down_sync(0xffffffff, partial, offset);
+}
+// 此时完整结果只在 lane 0；需要时再 broadcast。
+float total = __shfl_sync(0xffffffff, partial, 0);
+\end{lstlisting}
+
+第一轮 offset 16 把 16--31 的值加到 0--15，第二轮 offset 8 再合并，以此类推。5 轮后 lane 0
+持有 32 个 lane 的总和。相比每个 lane 写 shared memory 再同步，warp shuffle 不需要 block barrier。
+
+dlog 对 CUB Reduce 的拆解把归约分成 Thread、Warp、Block、Agent、Kernel、Dispatch、Device 七层，
+核心价值正是把“单线程局部计算”“warp 通信”“block 通信”和“shape/硬件策略选择”隔离开
+\cite{dlogcub}。本项目规模更小，但保持同一依赖方向。
+
+\section{Occupancy 不是越高越好}
+
+occupancy 表示一个 SM 上实际驻留 warp 数与硬件上限的比例。限制因素包括：
+
+\begin{itemize}
+  \item 每个 block 的线程数；
+  \item 每个线程的 register 数；
+  \item 每个 block 的 shared-memory bytes；
+  \item 硬件允许的 block/warp 上限。
+\end{itemize}
+
+更高 occupancy 能隐藏 global-memory latency，但 register 太少会造成 spill，把本应在寄存器的数据写到
+local memory（实际位于显存层次），反而更慢。短 attention 保留多个 query 和 output accumulator，
+register 压力较高，因此使用 4 个 warp/CTA，而不是盲目增加到 8 或 16 个 warp。
+
+\section{Roofline：先判断受计算还是受带宽限制}
+
+算术强度定义为
+
+\begin{equation}
+I=\frac{\text{执行的 FLOP}}{\text{从主要存储层传输的 bytes}}
+\quad[\mathrm{FLOP/byte}].
+\end{equation}
+
+若设备峰值计算吞吐为 $C_{peak}$，带宽为 $BW_{peak}$，理论性能上界是
+
+\begin{equation}
+P\le\min(C_{peak}, BW_{peak}\cdot I).
+\label{eq:roofline}
+\end{equation}
+
+\begin{center}
+\begin{tikzpicture}[x=1.2cm,y=0.9cm]
+  \draw[->] (0,0) -- (8,0) node[right] {arithmetic intensity $I$};
+  \draw[->] (0,0) -- (0,5) node[above] {performance $P$};
+  \draw[very thick,accentblue] (0.6,0.6) -- (4.4,4.4);
+  \draw[very thick,accent] (4.4,4.4) -- (7.5,4.4);
+  \draw[dashed] (4.4,0) -- (4.4,4.4);
+  \node[rotate=45,accentblue] at (2.3,2.7) {bandwidth bound};
+  \node[accent] at (6.0,4.7) {compute bound};
+  \node[below] at (4.4,0) {ridge point};
+\end{tikzpicture}
+\captionof{figure}{Roofline 的作用是先判断优化方向，而不是事后为结果找解释。}
+\end{center}
+
+decode GEMV 对每个 BF16 权重约执行乘和加共 2 FLOP，同时至少读取 2 bytes 权重，理想算术强度约
+$1\ \mathrm{FLOP/byte}$。这类路径先减少字节；prefill GEMM 能在许多行间复用权重，算术强度更高，
+才更适合 Tensor Core。
+
+\section{Kernel launch 与同步成本}
+
+GPU kernel 工作很少时，CPU launch、dispatcher 和 stream 调度可能占明显比例。融合可以减少 launch，
+CUDA Graph 可以把固定的一串 launch 预先记录后 replay。但同步如 \code{tensor.item()} 会强迫 CPU
+等待 GPU，破坏异步流水。benchmark 因此只在阶段边界同步，不在每个 token 上回传标量。
+
+\begin{checkpoint}
+你应该能解释：一个 128-thread block 有几个 warp；合并访存和向量加载分别解决什么问题；为什么
+shared memory、occupancy 和 Tensor Core 都不是“用了就一定快”；以及式~\eqref{eq:roofline} 如何决定
+先优化 FLOP 还是 bytes。
+\end{checkpoint}

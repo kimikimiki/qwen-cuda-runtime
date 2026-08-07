@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 700" role="img" aria-labelledby="title desc">
+  <title id="title">Qwen3 0.6B model overview</title>
+  <desc id="desc">Token IDs flow through embedding, 28 decoder layers, final norm and tied language model head.</desc>
+  <defs>
+    <marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#31444e"/></marker>
+    <style>.b{rx:14;stroke:#31444e;stroke-width:2}.h{font:700 24px sans-serif;fill:#182b34}.t{font:600 19px sans-serif;fill:#182b34}.s{font:15px monospace;fill:#465a64}.a{stroke:#31444e;stroke-width:2.3;marker-end:url(#a)}</style>
+  </defs>
+  <rect width="960" height="700" fill="#f7f4ed"/>
+  <text class="h" x="50" y="45">Qwen3-0.6B: token IDs to next-token logits</text>
+  <rect class="b" x="300" y="75" width="360" height="70" fill="#dcecef"/>
+  <text class="t" x="480" y="105" text-anchor="middle">Token IDs</text><text class="s" x="480" y="130" text-anchor="middle">[B, S], integer</text>
+  <path class="a" d="M480 145V185"/>
+  <rect class="b" x="300" y="190" width="360" height="75" fill="#f3dfd6"/>
+  <text class="t" x="480" y="222" text-anchor="middle">Embedding lookup</text><text class="s" x="480" y="248" text-anchor="middle">[B, S, 1024]</text>
+  <path class="a" d="M480 265V305"/>
+  <rect class="b" x="245" y="310" width="470" height="135" fill="#e8ecd2"/>
+  <text class="t" x="480" y="345" text-anchor="middle">Decoder layer 0</text>
+  <text class="t" x="480" y="383" text-anchor="middle">...</text>
+  <text class="t" x="480" y="420" text-anchor="middle">Decoder layer 27</text>
+  <text class="s" x="735" y="345">Q/K/V pages per layer</text>
+  <text class="s" x="735" y="375">prefill: append S positions</text>
+  <text class="s" x="735" y="405">decode: append 1 position</text>
+  <path d="M715 375H700" stroke="#31444e" stroke-width="2"/>
+  <path class="a" d="M480 445V485"/>
+  <rect class="b" x="300" y="490" width="360" height="65" fill="#f3dfd6"/>
+  <text class="t" x="480" y="530" text-anchor="middle">Final RMSNorm</text>
+  <path class="a" d="M480 555V590"/>
+  <rect class="b" x="245" y="595" width="470" height="75" fill="#e4e2ee"/>
+  <text class="t" x="480" y="627" text-anchor="middle">Tied LM head and argmax</text>
+  <text class="s" x="480" y="653" text-anchor="middle">[B, 151936] -&gt; next token ID</text>
+  <text class="s" x="65" y="220">E = [151936, 1024]</text>
+  <text class="s" x="65" y="245">shared with LM head</text>
+</svg>

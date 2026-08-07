@@ -1,0 +1,222 @@
+\chapter{深度融合：Q/K Norm、RoPE 与 Cache Append}
+\label{chap:qk-rope-cache}
+
+\section{融合前的数据依赖}
+
+Q/K 的真实顺序是：projection 后得到 raw Q/K；每个 head 做 RMSNorm；归一化结果做 RoPE；旋转后的 K
+写 KV Cache；V 不旋转，直接写 cache。朴素写法会形成：
+
+\begin{equation}
+Q_{raw}\rightarrow Q_{norm}\rightarrow Q_{rope},
+\end{equation}
+
+\begin{equation}
+K_{raw}\rightarrow K_{norm}\rightarrow K_{rope}\rightarrow K_{cache},
+\qquad
+V\rightarrow V_{cache}.
+\end{equation}
+
+每个箭头若对应独立 kernel，就有多次 launch 和中间 tensor 读写。关键观察是：同一 head 的 128 个值
+可以全部由一个 warp 载入 register，归约后直接旋转并写最终目的地。
+
+\begin{center}
+\begin{tikzpicture}[node distance=5mm and 8mm]
+  \node[data] (q) {Raw Q};
+  \node[data,below=of q] (k) {Raw K};
+  \node[data,below=of k] (v) {Raw V};
+  \node[compute,right=14mm of k,minimum width=38mm,minimum height=24mm] (fuse)
+    {one warp / head\\FP32 RMS reduction\\normalize + RoPE};
+  \node[data,right=14mm of q] (qo) {Rotated Q};
+  \node[data,right=14mm of k] (ko) {Rotated K};
+  \node[storage,right=16mm of fuse] (cache) {Packed K/V\\physical page};
+  \draw[flow] (q) -- (fuse);
+  \draw[flow] (k) -- (fuse);
+  \draw[flow] (v) -- (fuse);
+  \draw[flow] (fuse) -- (qo);
+  \draw[flow] (fuse) -- (ko);
+  \draw[flow] (fuse) -- (cache);
+\end{tikzpicture}
+\captionof{figure}{Q/K 归一化和旋转留在 register，K/V 直接落到最终 cache layout。}
+\end{center}
+
+\section{为什么一个 warp 正好处理一个 head}
+
+$D=128$，warp 有 32 lane，所以每 lane 负责 4 个维度：
+
+\begin{equation}
+r(\ell,m)=\ell+32m,
+\qquad
+0\le\ell<32,\quad0\le m<4.
+\end{equation}
+
+例如 lane 5 负责维度 5、37、69、101。每个 lane 读取 4 个值到
+\code{float values[4]}，计算局部平方和：
+
+\begin{equation}
+u_\ell=\sum_{m=0}^{3}x_{\ell+32m}^2.
+\end{equation}
+
+warp reduction 得到
+
+\begin{equation}
+U=\sum_{\ell=0}^{31}u_\ell
+=\sum_{r=0}^{127}x_r^2.
+\end{equation}
+
+lane 0 持有 $U$，再通过 shuffle broadcast 给全部 lane：
+
+\begin{lstlisting}[language=C++,caption={head RMSNorm 的寄存器加载和 warp 归约}]
+float square_sum = 0.0F;
+#pragma unroll
+for (int item = 0; item < 4; ++item) {
+  values[item] = to_float(input[lane + item * 32]);
+  square_sum = fmaf(values[item], values[item], square_sum);
+}
+square_sum = warp_sum(square_sum);
+square_sum = __shfl_sync(0xffffffff, square_sum, 0);
+const float inverse_rms = rsqrtf(square_sum / 128.0F + epsilon);
+\end{lstlisting}
+
+没有 shared memory 和 block barrier。4 个 warp 组成一个 block，每个 warp 独立处理一个 head instance，
+让 block 有 128 threads，同时保持 head 内通信只用 shuffle。
+
+\section{half-rotation 的 lane-local 配对}
+
+RoPE 前后两半相距 64 维。对当前映射，item 0/2 相差 64，item 1/3 相差 64：
+
+\begin{align}
+r(\ell,2)-r(\ell,0)&=64,\\
+r(\ell,3)-r(\ell,1)&=64.
+\end{align}
+
+所以 paired item 可以写成 \code{item \^ 2}，不需要跨 lane shuffle。归一化后的 4 个值都在同一线程
+register 中：
+
+\begin{lstlisting}[language=C++,caption={RoPE 配对完全发生在 lane 本地}]
+const int paired_item = item ^ 2; // 0<->2, 1<->3
+const float paired =
+    item < 2 ? -normalized[paired_item] : normalized[paired_item];
+rotated[item] = normalized[item] * cos[dim]
+              + paired * sin[dim];
+\end{lstlisting}
+
+这正好实现式~\eqref{eq:rope}。如果 head dimension、RoPE 配对方式或 thread mapping 改变，
+\code{item \^ 2} 就不一定成立，因此 wrapper 明确要求 $D=128$。
+
+\section{从 head instance 恢复 batch、token 和 head}
+
+grid 把所有 $B\times S\times H$ 个 head 展平成 \code{head\_instance}。对 query：
+
+\begin{align}
+\operatorname{head}&=n\bmod H_q,\\
+\operatorname{token}&=\left\lfloor n/H_q\right\rfloor\bmod S,\\
+\operatorname{sample}&=\left\lfloor n/(SH_q)\right\rfloor.
+\end{align}
+
+代码不显式需要 query head 下标来访问连续 head 数据，但需要 token/sample 查 positions。对 K/V 使用
+$H_{kv}$ 做同样展开，并保留 KV head 下标 $j=n\bmod H_{kv}$ 计算 cache 地址。
+
+\section{Position 为什么是 GPU tensor}
+
+prefill positions 是 $0,1,\ldots,S-1$；decode position 是当前 \code{context\_lens}。kernel 读取
+
+\begin{equation}
+p=\code{positions[sample,token]},
+\end{equation}
+
+再访问 \code{cos[p,:]} 和 \code{sin[p,:]}。position 不作为 host 整数写死，因此同一 CUDA Graph
+replay 可以读取变化的 GPU 值。
+
+\section{逻辑位置到物理 page}
+
+设 page size 为 $P$，位置 $p$：
+
+\begin{align}
+\ell&=\left\lfloor p/P\right\rfloor,\\
+o&=p\bmod P,\\
+b&=\code{block\_table[sample,}\ell\code{]}.
+\end{align}
+
+$\ell$ 是逻辑页号，$o$ 是页内 token offset，$b$ 是物理 page。kernel 先检查 position、逻辑页和
+物理页范围，防止错误 block table 变成非法地址。
+
+\section{K cache 线性地址}
+
+K layout 为
+
+\begin{equation}
+[\text{block},H_{kv},D/x,P,x],
+\qquad x=16/\operatorname{element\_size}.
+\end{equation}
+
+BF16 时 $x=8$。维度 $r$ 被拆成 vector group $\lfloor r/x\rfloor$ 和 vector lane $r\bmod x$。
+线性 offset 为
+
+\begin{multline}
+\operatorname{offset}_K=
+\Big(\Big(\Big(\Big(bH_{kv}+j\Big)\frac{D}{x}
++\left\lfloor\frac{r}{x}\right\rfloor\Big)P+o\Big)x
++(r\bmod x)\Big).
+\label{eq:k-cache-offset}
+\end{multline}
+
+括号从左到右分别跨过 block、KV head、dimension vector、page token 和 vector lane。
+
+V layout 为
+
+\begin{equation}
+[\text{block},H_{kv},D,P],
+\end{equation}
+
+offset 更直接：
+
+\begin{equation}
+\operatorname{offset}_V=\big((bH_{kv}+j)D+r\big)P+o.
+\label{eq:v-cache-offset}
+\end{equation}
+
+\section{为什么返回 rotated K 又写 cache}
+
+prefill attention 需要连续的 rotated K 与当前 prompt 的 V 做 fused SDPA；future decode 需要同一 K/V
+位于 paged cache。所以 K kernel 同时写：
+
+\begin{itemize}
+  \item contiguous \code{rotated\_key}，供当前 prefill attention；
+  \item packed \code{key\_cache}，供后续 decode；
+  \item dimension-major \code{value\_cache}；
+\end{itemize}
+
+decode 也返回 rotated K，但当前 native/production decode attention 从已写 cache 读取；统一接口简化
+prefill/decode 模型代码，代价是一份很小的单-token输出。
+
+\section{两个 kernel 而不是一个 kernel}
+
+Q 有 16 heads，K/V 有 8 heads，且只有 K/V 写 cache。实现启动一个 Q kernel 和一个 K/V kernel，
+避免在同一 warp 中处理不同 head 数和不同 mutation 逻辑。相比原来的 Q norm、K norm、Q RoPE、
+K RoPE/cache 多段路径，仍显著减少 launch 和中间访问。
+
+\begin{warningbox}
+“fused Q/K operator”不等于只有一个 CUDA launch；它是一个 PyTorch operator 内部的两个专用 kernel。
+性能论述必须按实际 launch 和数据流描述，不能因为 API 名字含 fused 就宣称所有工作在一个 kernel。
+\end{warningbox}
+
+\section{适用条件与代价}
+
+\begin{itemize}
+  \item 只支持 FP16/BF16，浮点 tensor dtype 必须一致；
+  \item head dimension 固定 128；
+  \item cache vector width 由 16-byte packing 推导；
+  \item positions、block table 必须 contiguous 且 dtype 正确；
+  \item 专用映射换来更少通信，但不能直接复用到 head dimension 64/256。
+\end{itemize}
+
+\begin{codepath}
+实现位于 \code{csrc/rope\_cache.cu}：\code{load\_head\_and\_inverse\_rms} 归约，
+\code{normalize\_and\_rotate} 完成 head norm/RoPE，\code{q\_norm\_rope\_kernel} 写 Q，
+\code{k\_norm\_rope\_cache\_kernel} 写 K/V cache。
+\end{codepath}
+
+\begin{checkpoint}
+你应该能证明每 lane 的 4 个维度为何让 \code{item \^ 2} 完成 half-rotation，能逐括号解释
+式~\eqref{eq:k-cache-offset}，并说明融合为何减少 IO、又为何仍保留 Q 和 K/V 两次 launch。
+\end{checkpoint}

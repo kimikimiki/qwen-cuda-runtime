@@ -1,0 +1,155 @@
+\chapter{先建性能模型，再决定写哪个 Kernel}
+\label{chap:performance-model}
+
+\section{优化不是把所有算子改写成 CUDA}
+
+PyTorch 最终也会调用 CUDA。真正的问题是：现有调用是否产生多余 launch、重复全局内存往返、错误
+layout、过大的中间 tensor，或不适合当前 shape 的通用 kernel。项目采用以下决策顺序：
+
+\begin{enumerate}
+  \item 写出数学和 shape；
+  \item 估算 FLOP、必需 bytes 和中间存储；
+  \item 判断 prefill/decode、短/长 context；
+  \item 先复用成熟库，再对无法表达的数据流做融合；
+  \item microbenchmark 只筛选 kernel，最终以模型正确性和完整请求验证。
+\end{enumerate}
+
+\section{Decode 固定权重流量}
+
+每层 7 个线性矩阵共有
+
+\begin{equation}
+N_{matrix,layer}=15728640
+\end{equation}
+
+个参数。28 层 BF16 权重字节数为
+
+\begin{equation}
+15728640\times28\times2=880803840\ \text{bytes}=840\ \text{MiB}.
+\end{equation}
+
+LM head 还有
+
+\begin{equation}
+151936\times1024\times2=296.75\ \text{MiB}.
+\end{equation}
+
+所以 batch-one decode 每 token 的线性层理想权重流量约 1136.75 MiB，实际 cache hierarchy 可能复用
+部分数据，但不能假设整套权重常驻有限 cache。
+
+线性层 FLOP 约为权重元素数的两倍：
+
+\begin{equation}
+F_{linear}=2\left(28\times15728640+151936\times1024\right)
+=1191968768\ \text{FLOP/token}.
+\end{equation}
+
+对应算术强度仍接近 $1\ \mathrm{FLOP/byte}$，因此 decode 首先是 weight-streaming 问题。
+
+\section{Attention 随 context 增长}
+
+每层每个 query head 对 $S$ 个 key 做长度 $D$ 点积，再对 $S$ 个 value 做加权和。乘加按 2 FLOP
+计数：
+
+\begin{align}
+F_{QK,layer}&=2H_qSD,\\
+F_{PV,layer}&=2H_qSD,\\
+F_{attn,total}&=4LH_qSD.
+\end{align}
+
+代入 $L=28,H_q=16,D=128$：
+
+\begin{center}
+\begin{tabular}{rrr}
+\toprule
+Context $S$ & 28 层 attention FLOP/token & 理想 K/V read/token \\
+\midrule
+128 & 29.36 MFLOP & 14 MiB \\
+1024 & 234.88 MFLOP & 112 MiB \\
+4096 & 939.52 MFLOP & 448 MiB \\
+8192 & 1879.05 MFLOP & 896 MiB \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+8K 时 attention FLOP 已超过固定 linear FLOP，KV read 也接近全部 layer weight bytes。因此短 prompt
+优化 LM head 有明显端到端收益，8K 时收益被 attention/prefill 稀释，是由公式预测的结果。
+
+\section{按 shape 建立实现矩阵}
+
+\begin{longtable}{p{27mm}p{30mm}p{38mm}p{55mm}}
+\toprule
+路径 & 关键 shape & 瓶颈 & 本项目选择 \\
+\midrule
+Prefill linear & $M=S\gg1$ & compute/tile reuse & packed GEMM + cuBLAS Tensor Core \\
+Decode linear & $M=1$ & weight bytes & cuBLAS BF16；LM head 可选 W8A16 CUDA-core GEMV \\
+Prefill attention & $S\times S$ & score IO/显存 & PyTorch fused SDPA/FlashAttention \\
+Decode attention short & $S\le256$ & launch、并行度、GQA 重读 & grouped one-CTA-per-KV-head \\
+Decode attention long & $S>256$ & KV bytes、CTA 数不足 & 64-token split-KV + second reduction \\
+RMSNorm & width 1024/128 & 多次读写与归约 & FP32 reduction；可与 residual/QK/RoPE 融合 \\
+SwiGLU & 6144 input & elementwise IO & packed gate/up + fused SiLU multiply \\
+Generation loop & 固定 decode shape & CPU launch/sync & CUDA Graph；short/long 两张图 \\
+\bottomrule
+\end{longtable}
+
+OneFlow 的 Softmax 优化同样按最后一维宽度分派：小行由一个 warp 处理，中等行由 block/shared-memory
+处理，更大行再采用另一策略\cite{oneflowsoftmax}。不存在对所有 shape 都最优的单一 launch 配置。
+
+\section{Naive 版本的五类浪费}
+
+\subsection{同一数据被多个 elementwise kernel 反复读写}
+
+Q/K 原始路径可能依次启动 RMSNorm、RoPE、cache append。每个 kernel 都从 global memory 读输入、写
+中间值。融合让数据在 register 中完成 normalize 和 rotate，并直接写最终 Q/K/cache。
+
+\subsection{GQA 共享语义没有变成数据复用}
+
+如果每个 query head 单独 launch/CTA，两个 head 会重复读取同一 KV head。grouped kernel 让一个 CTA
+同时处理 $G=2$ query，K/V 只加载一次。
+
+\subsection{短 context 并行过度，长 context 并行不足}
+
+短 context split 成许多 partition 会让第二次归约成本占比过高；长 context 只用一个 CTA/head 又无法
+提供足够 CTA 隐藏显存延迟。因此阈值两侧使用不同 kernel。
+
+\subsection{每 token 的 Python/dispatcher launch}
+
+28 层乘多个算子，再乘 127 decode steps，launch 数很多。CUDA Graph 把固定工作记录成设备图，replay
+避免重复 Python 和 dispatcher 路径。
+
+\subsection{把计算瓶颈误判成 Tensor Core 不足}
+
+$M=1$ GEMV 读一遍权重只做一次点积。用 16-row MMA tile 会浪费行或填充数据，不能减少权重 bytes。
+项目实测 custom WMMA 慢于 cuBLAS 后删除，而不是为了展示指令保留负优化。
+
+\section{融合的收益和代价}
+
+融合通常减少 launch 和中间 tensor IO，但会增加：
+
+\begin{itemize}
+  \item kernel 参数和输入契约复杂度；
+  \item register live range，可能降低 occupancy；
+  \item shape specialization，降低通用性；
+  \item 单元测试组合数量；
+  \item graph capture 对固定地址和分支的要求。
+\end{itemize}
+
+所以项目只融合有共同数据通路的操作：residual+RMSNorm、gate/up activation、Q/K norm+RoPE+cache。
+它没有把整层塞进一个巨大 kernel，也没有重写成熟的 prefill GEMM。
+
+\section{优化验收必须分四层}
+
+\begin{enumerate}
+  \item \textbf{算子正确性：}与 FP32/PyTorch 定义比较误差；
+  \item \textbf{算子性能：}相同 shape、dtype、stream 下 microbenchmark；
+  \item \textbf{模型质量：}logits、top-1、teacher-forced 多步一致率；
+  \item \textbf{端到端性能：}同 token、同输出长度、完整 prefill+decode。
+\end{enumerate}
+
+只通过第 2 层的全层 W8A16 在第 3 层失败，因此被删除；只展示“回答看起来正常”则连第 1 层都不能
+替代。
+
+\begin{checkpoint}
+你应该能算出 decode 的固定 linear weight bytes，解释为何 8K attention 会接管瓶颈，并能根据 shape
+说明项目为什么需要 prefill/decode、short/long、BF16/W8 多条路径。
+\end{checkpoint}

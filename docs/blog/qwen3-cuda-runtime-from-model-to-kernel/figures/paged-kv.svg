@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500" role="img" aria-labelledby="title desc">
+  <title id="title">Paged KV cache address translation</title>
+  <desc id="desc">A logical token position is divided into logical page and page offset, then block table maps it to a physical page.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.t{font:600 18px sans-serif;fill:#172831}.s{font:15px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;fill:none;marker-end:url(#a)}.b{rx:10;stroke:#30434d;stroke-width:1.8}</style></defs>
+  <rect width="1000" height="500" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Logical token 37 with page size 16</text>
+  <rect class="b" x="50" y="80" width="220" height="75" fill="#dcecef"/><text class="t" x="160" y="108" text-anchor="middle">position p = 37</text><text class="s" x="160" y="135" text-anchor="middle">logical sequence</text>
+  <path class="a" d="M270 117H340"/>
+  <rect class="b" x="345" y="75" width="275" height="85" fill="#f3dfd6"/><text class="t" x="482" y="105" text-anchor="middle">divide by P = 16</text><text class="s" x="482" y="132" text-anchor="middle">page l=2, offset o=5</text>
+  <path class="a" d="M620 117H690"/>
+  <rect class="b" x="695" y="75" width="255" height="85" fill="#e8ecd2"/><text class="t" x="822" y="105" text-anchor="middle">block_table[b,2]</text><text class="s" x="822" y="132" text-anchor="middle">physical page q=9</text>
+  <text class="t" x="55" y="230">Logical pages</text>
+  <g fill="#dcecef" stroke="#30434d"><rect x="220" y="195" width="110" height="55"/><rect x="350" y="195" width="110" height="55"/><rect x="480" y="195" width="110" height="55"/><rect x="610" y="195" width="110" height="55"/></g>
+  <text class="s" x="275" y="228" text-anchor="middle">L0</text><text class="s" x="405" y="228" text-anchor="middle">L1</text><text class="s" x="535" y="228" text-anchor="middle">L2</text><text class="s" x="665" y="228" text-anchor="middle">L3</text>
+  <text class="t" x="55" y="360">Physical pages</text>
+  <g fill="#e8ecd2" stroke="#30434d"><rect x="180" y="325" width="90" height="55"/><rect x="290" y="325" width="90" height="55"/><rect x="400" y="325" width="90" height="55"/><rect x="510" y="325" width="90" height="55"/><rect x="620" y="325" width="90" height="55"/><rect x="730" y="325" width="90" height="55"/></g>
+  <text class="s" x="225" y="358" text-anchor="middle">P4</text><text class="s" x="335" y="358" text-anchor="middle">P9</text><text class="s" x="445" y="358" text-anchor="middle">P2</text><text class="s" x="555" y="358" text-anchor="middle">P7</text><text class="s" x="665" y="358" text-anchor="middle">P1</text><text class="s" x="775" y="358" text-anchor="middle">P6</text>
+  <path class="a" d="M275 250L225 325"/><path class="a" d="M405 250L555 325"/><path class="a" d="M535 250L335 325"/><path class="a" d="M665 250L775 325"/>
+  <rect class="b" x="280" y="420" width="440" height="52" fill="#e4e2ee"/><text class="s" x="500" y="451" text-anchor="middle">read/write page q=9, offset o=5, head j, dimension r</text>
+</svg>

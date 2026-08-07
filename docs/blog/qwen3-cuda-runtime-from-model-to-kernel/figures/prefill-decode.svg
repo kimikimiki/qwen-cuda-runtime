@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 430" role="img" aria-labelledby="title desc">
+  <title id="title">Prefill and decode timeline</title>
+  <desc id="desc">Prefill processes all prompt tokens, then decode appends one KV position and reads all history per step.</desc>
+  <defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0 0L10 4L0 8Z" fill="#30434d"/></marker><style>.t{font:600 18px sans-serif;fill:#172831}.s{font:14px monospace;fill:#435660}.a{stroke:#30434d;stroke-width:2.2;marker-end:url(#a)}.tok{stroke:#30434d;stroke-width:1.5;rx:6}</style></defs>
+  <rect width="1000" height="430" fill="#f7f4ed"/>
+  <text x="45" y="44" style="font:700 25px sans-serif;fill:#172831">Prefill builds history once; decode reuses it one token at a time</text>
+  <text class="t" x="80" y="105">Prefill</text>
+  <g fill="#dcecef">
+    <rect class="tok" x="180" y="75" width="70" height="55"/><rect class="tok" x="255" y="75" width="70" height="55"/><rect class="tok" x="330" y="75" width="70" height="55"/><rect class="tok" x="405" y="75" width="70" height="55"/><rect class="tok" x="480" y="75" width="70" height="55"/>
+  </g>
+  <text class="s" x="215" y="108" text-anchor="middle">t0</text><text class="s" x="290" y="108" text-anchor="middle">t1</text><text class="s" x="365" y="108" text-anchor="middle">...</text><text class="s" x="440" y="108" text-anchor="middle">tS-2</text><text class="s" x="515" y="108" text-anchor="middle">tS-1</text>
+  <path class="a" d="M570 102H690"/><text class="s" x="630" y="88" text-anchor="middle">one model pass</text>
+  <rect x="710" y="75" width="210" height="55" rx="8" fill="#e8ecd2" stroke="#30434d" stroke-width="1.5"/><text class="t" x="815" y="108" text-anchor="middle">write S KV entries</text>
+  <text class="t" x="80" y="225">Decode step n</text>
+  <rect class="tok" x="220" y="195" width="90" height="55" fill="#f3dfd6"/><text class="s" x="265" y="228" text-anchor="middle">new token</text>
+  <path class="a" d="M310 222H430"/><rect x="450" y="195" width="180" height="55" rx="8" fill="#e4e2ee" stroke="#30434d" stroke-width="1.5"/><text class="t" x="540" y="228" text-anchor="middle">one-token pass</text>
+  <path class="a" d="M630 222H745"/><rect x="765" y="195" width="155" height="55" rx="8" fill="#e8ecd2" stroke="#30434d" stroke-width="1.5"/><text class="t" x="842" y="218" text-anchor="middle">append 1 KV</text><text class="s" x="842" y="239" text-anchor="middle">read all T KV</text>
+  <path class="a" d="M842 250V310H265V250"/><text class="s" x="560" y="300" text-anchor="middle">argmax output becomes the next graph input</text>
+  <text class="s" x="90" y="370">Prefill linear layers: M=B*S, weight reuse -&gt; GEMM</text>
+  <text class="s" x="90" y="397">Decode linear layers: M=B=1, fixed weight traffic -&gt; GEMV</text>
+</svg>

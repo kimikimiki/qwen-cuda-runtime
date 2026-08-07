@@ -1,0 +1,177 @@
+\chapter{从一个数字到一个 Tensor：线性代数与存储}
+\label{chap:tensor-math}
+
+\section{标量、向量、矩阵和 tensor}
+
+一个\textbf{标量}是单个数字，例如温度 $0.7$。一个\textbf{向量}是一列有顺序的数字，例如
+
+\begin{equation}
+\tensor{x}=[x_0,x_1,\ldots,x_{d-1}]\in\R^d.
+\end{equation}
+
+Qwen3 中一个 token 的 hidden state 就是长度 $d=1024$ 的向量。把 $S$ 个 token 的向量按行叠放，
+得到矩阵 $\tensor{X}\in\R^{S\times d}$。再把 $B$ 个请求叠放，得到三维 tensor
+$\tensor{X}\in\R^{B\times S\times d}$。
+
+\begin{intuitionbox}
+维度不是“越多越高级”。它只是给同一段线性内存增加下标含义。\shape{[1,128,1024]} 表示有
+1 个请求、128 个 token、每个 token 1024 个数，而不是在显存里真的摆了一个立方体。
+\end{intuitionbox}
+
+\section{下标如何变成线性地址}
+
+对 contiguous 的 $\tensor{X}\in\R^{B\times S\times d}$，元素
+$X_{b,s,k}$ 的线性下标是
+
+\begin{equation}
+\operatorname{offset}(b,s,k)=(bS+s)d+k.
+\end{equation}
+
+推导过程是：跳过前面 $b$ 个请求，每个请求有 $Sd$ 个元素；再跳过当前请求前面 $s$ 个 token，
+每个 token 有 $d$ 个元素；最后移动 $k$ 个元素。
+
+若 dtype 是 BF16，每个元素 2 bytes，那么字节地址为
+
+\begin{equation}
+\operatorname{byte\_offset}(b,s,k)=2\big((bS+s)d+k\big).
+\end{equation}
+
+CUDA kernel 中看到的复杂指针算式，本质上都是把多维下标按这个方法展开。
+
+\section{shape、stride、view 与 contiguous}
+
+shape 说明每维长度，stride 说明某一维下标增加 1 时，要在线性内存中跨过多少个元素。contiguous
+的 \shape{[B,S,d]} tensor 的 stride 是
+
+\begin{equation}
+\operatorname{stride}=[Sd,d,1].
+\end{equation}
+
+假设对 $\tensor{X}$ 调用 \code{transpose(1,2)}，shape 变为 \shape{[B,d,S]}，但数据没有搬动；
+stride 变为 \shape{[Sd,1,d]}。此时最后一维不连续。
+
+\begin{itemize}
+  \item \code{view} 只在现有 stride 能表达目标 shape 时改变解释方式；
+  \item \code{transpose} 通常只交换 shape 和 stride；
+  \item \code{contiguous} 在必要时分配新 tensor 并按新顺序复制数据。
+\end{itemize}
+
+本项目把 packed QKV 切开后调用 \code{contiguous()}，因为自定义 CUDA 算子要求每个 head 的
+128 个元素连续。漏掉这一步，不只是性能变差，而是下标假设失效。
+
+\section{线性层逐元素推导}
+
+输入向量 $\tensor{x}\in\R^{d_{in}}$，权重
+$\tensor{W}\in\R^{d_{out}\times d_{in}}$。输出
+$\tensor{y}\in\R^{d_{out}}$ 的第 $j$ 个元素为
+
+\begin{equation}
+y_j=\sum_{k=0}^{d_{in}-1}W_{j,k}x_k.
+\label{eq:linear-element}
+\end{equation}
+
+这里：
+
+\begin{itemize}
+  \item $j$ 是输出行下标，范围 $0\le j<d_{out}$；
+  \item $k$ 是输入/归约维下标，范围 $0\le k<d_{in}$；
+  \item 每个 $W_{j,k}x_k$ 是一次乘法；
+  \item 把乘积加到部分和是一次加法。
+\end{itemize}
+
+因此一个输出大约需要 $2d_{in}$ FLOP，全部输出需要
+
+\begin{equation}
+\flops_{linear}\approx2d_{out}d_{in}.
+\end{equation}
+
+对 $M=BS$ 行输入，矩阵形式为
+
+\begin{equation}
+\tensor{Y}_{M\times d_{out}}
+=\tensor{X}_{M\times d_{in}}
+\tensor{W}^{\mathsf T}_{d_{in}\times d_{out}},
+\end{equation}
+
+计算量约为 $2Md_{in}d_{out}$ FLOP。这就是 GEMM 中常见的 $M,N,K$：
+
+\begin{equation}
+M=BS,\qquad N=d_{out},\qquad K=d_{in}.
+\end{equation}
+
+\section{为什么 prefill 是 GEMM，decode 更像 GEMV}
+
+prefill 时 $S$ 可能是 1024，因此 $M=BS$ 很大，同一块权重会被许多输入行复用。decode 时每次只有
+一个新 token，$M=B=1$，公式退化为矩阵乘向量（GEMV）。
+
+\begin{center}
+\begin{tikzpicture}[scale=0.75]
+  \draw[fill=softblue] (0,0) rectangle (2.8,4.2);
+  \node[align=center] at (1.4,2.1) {Prefill $X$\\$M\gg1$};
+  \draw[fill=accent!12] (3.6,0) rectangle (7.8,4.2);
+  \node at (5.7,2.1) {$W^{\mathsf T}$};
+  \draw[flow] (2.8,2.1) -- (3.6,2.1);
+  \node at (9.4,2.1) {$=$};
+  \draw[fill=soft] (10.2,0) rectangle (13.0,4.2);
+  \node at (11.6,2.1) {$Y$};
+  \draw[fill=softblue] (0,-1.5) rectangle (2.8,-1.15);
+  \node[left] at (0,-1.325) {Decode};
+  \draw[fill=accent!12] (3.6,-3.2) rectangle (7.8,-1.15);
+  \node at (5.7,-2.175) {$W^{\mathsf T}$};
+  \draw[flow] (2.8,-1.325) -- (3.6,-1.325);
+  \node at (9.4,-1.325) {$=$};
+  \draw[fill=soft] (10.2,-1.5) rectangle (13.0,-1.15);
+\end{tikzpicture}
+\captionof{figure}{同一个线性层在 prefill 中是多行 GEMM，在 decode 中是单行 GEMV。}
+\end{center}
+
+\section{dtype：数值范围、精度和字节数}
+
+浮点数可以粗略看成“符号、指数、有效数字”。指数决定能表示多大范围，尾数决定相邻数字有多密。
+
+\begin{center}
+\begin{tabular}{lrrrl}
+\toprule
+类型 & bytes & 指数位 & 尾数位（不含隐藏位） & 本项目用途 \\
+\midrule
+FP64 & 8 & 11 & 52 & 不用于大模型默认推理，吞吐和容量代价高 \\
+FP32 & 4 & 8 & 23 & 归约、scale、online softmax 状态 \\
+TF32 & 4 & 8 & 10 & Ampere 上 FP32 GEMM 的 Tensor Core 输入格式 \\
+BF16 & 2 & 8 & 7 & 模型权重、activation、KV Cache \\
+FP16 & 2 & 5 & 10 & 支持的备选输入，范围小于 BF16 \\
+FP8 & 1 & 视格式而定 & 视格式而定 & 本项目未实现，需要硬件和校准支持 \\
+INT8 & 1 & 不适用 & 定点整数 & 仅 LM-head 权重副本 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+BF16 的范围接近 FP32，但有效数字少。若把 1024 个平方直接用 BF16 相加，小增量可能被大部分和
+吞掉。因此 RMSNorm、attention score 和量化点积都使用 FP32 累加，最终再写回 BF16。
+
+\section{存储量的统一算法}
+
+一个 tensor 的存储量为
+
+\begin{equation}
+\bytes(\tensor{X})=\left(\prod_r\operatorname{shape}_r\right)
+\times\operatorname{element\_size}.
+\end{equation}
+
+例如 $\tensor{Q}\in\R^{1\times128\times16\times128}$ 使用 BF16：
+
+\begin{align}
+\operatorname{elements}(\tensor{Q})
+&=1\times128\times16\times128=262144,\\
+\bytes(\tensor{Q})
+&=262144\times2=524288\ \text{bytes}=0.5\ \text{MiB}.
+\end{align}
+
+\begin{warningbox}
+MB 和 MiB 不同：$1\ \mathrm{MB}=10^6$ bytes，$1\ \mathrm{MiB}=2^{20}$ bytes。本文计算 GPU
+存储时统一使用 MiB。
+\end{warningbox}
+
+\begin{checkpoint}
+你应该能从 \shape{[B,S,d]} 写出 contiguous offset，能解释 $Y=XW^{\mathsf T}$ 的每个维度，
+并能说明为什么 $M=1$ 时减少权重字节通常比追求更高 Tensor Core FLOP/s 更重要。
+\end{checkpoint}
